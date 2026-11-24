@@ -1,6 +1,21 @@
+#Requires -RunAsAdministrator
+
+$pwshPath = Join-Path $Env:LOCALAPPDATA 'Microsoft\WindowsApps\pwsh.exe'
+
+# Bootstrap the latest stable PowerShell
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    $ErrorActionPreference = 'Stop'
+    winget install --id Microsoft.PowerShell --exact --source winget
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+
+    & $pwshPath -NoProfile -ExecutionPolicy RemoteSigned -File $PSCommandPath
+    exit $LASTEXITCODE
+}
+
 # Set execution policy
 Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
-Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope LocalMachine
 
 # Install Chocolatey
 Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
@@ -13,10 +28,10 @@ choco config set --name=commandExecutionTimeoutSeconds --value=0
 $Env:ChocolateyToolsLocation = 'C:\Tools'
 [Environment]::SetEnvironmentVariable('ChocolateyToolsLocation', 'C:\Tools', 'Machine')
 
-# Install PowerShell Core
+# Install development tools
 winget source update
 winget install Git.Git Git.MinGit GitHub.cli --scope=machine
-winget install JanDeDobbeleer.OhMyPosh --scope=machine
+winget install JanDeDobbeleer.OhMyPosh
 winget install Microsoft.VisualStudioCode --scope=machine
 winget install Microsoft.WindowsTerminal --scope=machine
 
@@ -25,13 +40,22 @@ Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
 Install-Module -Name posh-git -AcceptLicense -Force -Confirm:$false
 Install-Module -Name PSReadLine -SkipPublisherCheck -AcceptLicense -Force -Confirm:$false
 Install-Module -Name Get-ChildItemColor -AllowClobber -AcceptLicense -Force -Confirm:$false
-New-ItemProperty -Path "HKLM:\SOFTWARE\OpenSSH" -Name DefaultShell -Value "${Env:ProgramFiles}\PowerShell\7\pwsh.exe" -PropertyType String -Force
+
+# Setup OpenSSH to use PowerShell as default shell
+$openSshSubKey = 'SOFTWARE\OpenSSH'
+[Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($openSshSubKey).Dispose()
+$null = New-ItemProperty -LiteralPath "HKLM:\$openSshSubKey" -Name DefaultShell -PropertyType String -Value $pwshPath -Force -ErrorAction Stop
+
+Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage" -Name "ACP" -Value "65001"
+Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage" -Name "OEMCP" -Value "65001"
+Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage" -Name "MACCP" -Value "65001"
 
 if (!(Test-Path -Path $PROFILE.CurrentUserAllHosts)) {
     New-Item -Path $PROFILE.CurrentUserAllHosts -Type File -Force
 }
 @"
-chcp 65001
+`$null = chcp 65001
+[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
 
 Import-Module -Name PSReadLine -Force -ErrorAction:Ignore
 Import-Module -Name posh-git -ErrorAction:Ignore
@@ -99,8 +123,8 @@ Function Set-Proxy {
     [Environment]::SetEnvironmentVariable('all_proxy', "socks5://`${ProxyHost}:`${SocksPort}", 'User')
 
     `$regKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-    Set-ItemProperty -Path `$regKey -Name ProxyEnable -Value 1
-    Set-ItemProperty -Path `$regKey -Name ProxyServer -Value "`${ProxyHost}:`${HttpPort}"
+    Set-ItemProperty -LiteralPath `$regKey -Name ProxyEnable -Value 1
+    Set-ItemProperty -LiteralPath `$regKey -Name ProxyServer -Value "`${ProxyHost}:`${HttpPort}"
 }
 Function Reset-Proxy {
     Remove-Item -Path Env:\http_proxy -ErrorAction:Ignore
@@ -113,13 +137,13 @@ Function Reset-Proxy {
     [Environment]::SetEnvironmentVariable('all_proxy', `$null, 'User')
 
     `$regKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-    Set-ItemProperty -Path `$regKey -Name ProxyEnable -Value 0
-    Set-ItemProperty -Path `$regKey -Name ProxyServer -Value ""
+    Set-ItemProperty -LiteralPath `$regKey -Name ProxyEnable -Value 0
+    Set-ItemProperty -LiteralPath `$regKey -Name ProxyServer -Value ""
 }
 "@ | Set-Content -Path $PROFILE.CurrentUserAllHosts -Encoding utf8
 
 # Install Chocolatey packages
-winget install Python.Python.3.14 --scope=machine
+winget install Python.Python.3.15 --scope=machine
 choco install cmake --installargs="'ADD_CMAKE_TO_PATH=System'" --yes
 choco install vim --params="'/InstallDir:${Env:ChocolateyToolsLocation}\Vim /NoDesktopShortcuts'" --yes
 choco install fzf bat ripgrep yazi eza shellcheck wget mingw --yes

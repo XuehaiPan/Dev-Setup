@@ -60,7 +60,6 @@
         "comments": true,
         "strings": true,
     },
-    "editor.aiStats.enabled": true,
     "diffEditor.ignoreTrimWhitespace": false,
     "diffEditor.renderIndicators": true,
     "diffEditor.renderSideBySide": true,

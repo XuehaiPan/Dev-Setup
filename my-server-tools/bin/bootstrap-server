@@ -355,7 +355,7 @@ PACKAGES=(
     procps sed tar unzip wget xz-utils zsh
 )
 exec_cmd "/usr/bin/apt-get install --yes --no-install-recommends \
-    ${PACKAGES[*]} adduser mount perl rsync util-linux"
+    ${PACKAGES[*]} adduser mount perl rsync uidmap util-linux"
 
 if [[ -d "/run/systemd/system" && -x "/usr/bin/systemctl" ]]; then
     DOCKER_UNITS=(docker.service docker.socket containerd.service)

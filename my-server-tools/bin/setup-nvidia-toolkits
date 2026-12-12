@@ -971,7 +971,7 @@ function main() {
     local -x DEBIAN_FRONTEND="noninteractive" LC_ALL="C"
     exec_cmd "/usr/bin/apt-get update"
     exec_cmd "/usr/bin/apt-get install --yes --no-install-recommends \
-        ca-certificates curl git gnupg jq kmod lsof mawk procps sudo"
+        ca-certificates curl git gnupg jq kmod lsof mawk procps sudo uidmap"
     INSTALLED_DRIVER="$(installed_driver)"
     if [[ -n "${UPGRADE}" && -z "${SELECTOR}" && -n "${INSTALLED_DRIVER}" ]]; then
         SELECTOR="package"

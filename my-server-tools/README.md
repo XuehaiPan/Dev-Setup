@@ -6,12 +6,12 @@ From the Dev-Setup repository root, run `cd my-server-tools` before using the ex
 
 | Command                                                              | Purpose                                                                                             |
 | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| [`bootstrap-server`](#bootstrap-a-fresh-server)                      | Configure the host admin account and build the template for new users.                              |
+| [`bootstrap-server`](#bootstrap-a-fresh-server)                      | Configure the host admin and system storage, then build the template for new users.                 |
 | [`add-user`](#add-user)                                              | Create a local account, its home, and its data directory.                                           |
 | [`delete-user`](#delete-user)                                        | Remove a local account, its home, and its data.                                                     |
 | [`update-user-template`](#refresh-the-template)                      | Update the software that new accounts inherit.                                                      |
 | [`setup-nvidia-toolkits`](#set-up-the-nvidia-driver-on-a-gpu-server) | Install the host driver, Fabric Manager on NVSwitch nodes, and NVIDIA Container Toolkit for Docker. |
-| [`foreach-user-run`](#foreach-user-run)                              | Run a command in each local user’s home.                                                            |
+| [`foreach-user-run`](#foreach-user-run)                              | Run a command in each eligible local user’s home.                                                   |
 | [`warn-user`](#warn-user)                                            | Send a message to one user’s logged-in terminals.                                                   |
 | [`drop-caches`](#drop-caches)                                        | Flush pending writes and drop kernel filesystem caches.                                             |
 
@@ -19,7 +19,11 @@ For disk usage, package upgrades, and cache cleanup across accounts, see [Routin
 
 ## Bootstrap a fresh server
 
-Create `/data` or mount your data disk there. Allow space for a temporary copy of the user template. Run the bootstrap from your regular admin account to configure its home and build `/etc/skel` for new users.
+Create `/data` or mount your data disk there. Allow space for a temporary copy of the user template and for Docker images, containers, and volumes. If `/data` is a separate filesystem, configure it to mount before Docker and containerd start.
+
+Use a fresh node or one configured by an earlier bootstrap. Keep the node idle and its mounts unchanged during setup. The bootstrap manages the local Docker and containerd services and may stop them to [move their data](#docker-and-containerd).
+
+Run the bootstrap from your regular admin account to configure its home and build `/etc/skel` for new users.
 
 ```bash
 sudo bin/bootstrap-server
@@ -29,12 +33,41 @@ sudo bin/bootstrap-server
 - **Package mirrors.** Use `--set-mirrors` for CERNET mirrors or `--no-set-mirrors` to keep the existing sources on both the host and the template. If you omit both flags, the bootstrap prompts once in a terminal. Pressing Enter or running unattended keeps the existing sources.
 - **Template customization.** Pass `--edit` to open a shell as `server-admin` in the build container. Type `exit` when ready to publish the template.
 
+### System storage
+
+`/data/system` holds system files and directories that would otherwise take up space on the root filesystem. It mirrors the original paths below `/`. For example, `/opt/example` maps to `/data/system/opt/example`.
+
+The bootstrap sets `/data/system` to `root:root` with mode `0755` and copies the permission bits from `/var` to `/data/system/var`. It stages the user template in a private temporary directory under `/data/system/var` before copying it to `/etc/skel`.
+
+If `/data/system` and `/data/system/var` already exist, they must be root-owned directories separate from their ancestors. `/data` may be a symlink. Before changing permissions, the bootstrap checks whether any of these paths point into `/var/lib/docker` or `/var/lib/containerd` through a symlink or bind mount.
+
+#### Docker and containerd
+
+On systemd hosts, the bootstrap tries to move both local stores to `/data/system` so [containerd image layers and snapshots](https://docs.docker.com/engine/daemon/#daemon-data-directory) share the data disk with Docker volumes. **The move is optional.** If the bootstrap skips it, it prints the reason and continues building the template with the existing settings. The build still needs a working Docker Engine.
+
+| Original path (becomes a symlink) | New data directory                | Daemon setting                           |
+| --------------------------------- | --------------------------------- | ---------------------------------------- |
+| `/var/lib/docker`                 | `/data/system/var/lib/docker`     | `data-root` in `/etc/docker/daemon.json` |
+| `/var/lib/containerd`             | `/data/system/var/lib/containerd` | `root` in `/etc/containerd/config.toml`  |
+
+If either original path is a symlink or either destination already exists, the bootstrap skips the move for both services. This leaves completed migrations and partial setups untouched.
+
+For a fresh layout, the bootstrap checks `/data/system/var/lib` for conflicting mounts and validates the settings with `/usr/bin/dockerd --validate` and `/usr/bin/containerd config dump`. If it finds a mount conflict or a custom storage path in either configuration file listed above, it skips the move without stopping the services.
+
+The bootstrap gives `/data/system/var/lib` the permissions of `/var/lib`, then stops `docker.service`, `docker.socket`, and `containerd.service`. It skips the move if a mount remains at or below either store or if a directory from a store is bind-mounted elsewhere.
+
+The bootstrap copies and verifies the data, installs the settings and symlinks, and starts the services. Once containerd is active and Docker reports the new directory, the bootstrap renames the backup directory to end in `.cleanup` and deletes it. If the move or rename fails, the bootstrap tries to restore the original paths and settings so you can rerun it.
+
+If deletion fails, the bootstrap reports the remaining `/var/lib/.bootstrap-server.*.cleanup` directory and continues building the template. Later runs warn and continue. Inspect the backup before removing it.
+
+If an interrupted move or failed rollback leaves a backup without the `.cleanup` suffix, the next run stops. Inspect it before retrying because it may contain the only copy of the original data.
+
 ### What the bootstrap changes
 
 1. It installs APT prerequisites, clones Dev-Setup under `/tmp`, and runs it as the host admin. The host and container use the same revision, per-user Homebrew, and noninteractive setup. [Dev-Setup repository](https://github.com/XuehaiPan/Dev-Setup)
-2. It installs Docker with `--no-autostart` if the CLI is missing or a systemd host lacks `docker.service`. On systemd hosts it starts the local service for the build. The Docker CLI honors the selected context, `DOCKER_CONTEXT`, and `DOCKER_HOST`. To check which daemon a sudo invocation reaches, use `sudo docker context show` and `sudo docker info`. [Docker installer](https://get.docker.com/)
+2. It runs the [Docker installer](https://get.docker.com/) with `--no-autostart` if the CLI is missing or a systemd host lacks `docker.service`. On systemd hosts it starts Docker for the build. The bootstrap requires Docker Engine and does not support Podman. The template build honors the selected Docker context, `DOCKER_CONTEXT`, and `DOCKER_HOST`. Use `sudo docker context show` and `sudo docker info` to check which daemon the build will use.
 3. In a container matching the host’s distribution, release, and Debian package architecture, it runs Dev-Setup as `server-admin` with passwordless sudo. It copies selected profiles, settings, and tools to `/etc/skel` as `root:root`, preserving relative symlinks and hard links. For the host admin and the template account, it sets `DEFAULT_USER="root"` in Zsh. If `/usr/bin/vim.basic` is available, it creates `~/.selected_editor` for accounts missing that file.
-4. It removes the temporary checkout and container. On systemd hosts it restores the previous Docker and containerd service, socket, and boot settings, including masks. Newly installed units are stopped and disabled.
+4. It removes the temporary checkout and container. After a successful run on systemd hosts, it restores the previous Docker and containerd service, socket, and boot settings, including masks. Newly installed units are stopped and disabled.
 
 Rerunning the bootstrap reconfigures the host admin and rebuilds the template. It removes obsolete files inside the directories it copies and preserves unrelated top-level entries in `/etc/skel`. For routine updates between account creations, use [Refresh the template](#refresh-the-template).
 
@@ -70,7 +103,7 @@ If `/home/alice` or `/data/alice` already exists, inspect it and move it aside b
 sudo bin/delete-user alice
 ```
 
-Unmount any volume at or beneath `/data/USERNAME` first. If the script finds one, it prints the mount point and stops before deleting the account. It also refuses to delete `server-admin`, the reserved name `shared-data`, or any account with UID 0.
+Unmount any volume at or beneath `/data/USERNAME` first. If the script finds one, it prints the mount point and stops before deleting the account. The script also refuses to delete `server-admin` or any account with UID 0.
 
 ## Refresh the template
 
@@ -135,7 +168,7 @@ sudo docker run --rm --runtime=nvidia --gpus all ubuntu:latest nvidia-smi -L
 
 ### `foreach-user-run`
 
-Run a command as each local user whose recorded home is an existing directory at `/home/USERNAME`. Each command runs in `/bin/bash`, regardless of the user’s login shell. Bash sources `~/.bash_profile` and changes to the user’s home before evaluating the command.
+Run a command as each eligible local user whose recorded home is an existing directory at `/home/USERNAME`. Each command runs in `/bin/bash`, regardless of the user’s login shell. Bash sources `~/.bash_profile` and changes to the user’s home before evaluating the command.
 
 Pass the command as one nonblank string. Single quotes let the target user’s Bash expand variables and globs, so this example prints each user’s home directory. If the command string starts with a dash, put `--` before it.
 
@@ -175,10 +208,10 @@ sudo bin/drop-caches
 
 ## Routine maintenance
 
-List `/data` and its immediate subdirectories by size, largest first. The `-x` flag keeps the scan on the same filesystem.
+List `/data` and its immediate subdirectories, including `/data/system`, by size. The `-H` flag follows `/data` if it’s a symlink, and `-x` keeps the scan on that filesystem.
 
 ```bash
-sudo du -xh --max-depth=1 -- /data | sort -hr
+sudo du -Hxh --max-depth=1 -- /data | sort -hr
 ```
 
 Update Homebrew and list outdated packages for each account.

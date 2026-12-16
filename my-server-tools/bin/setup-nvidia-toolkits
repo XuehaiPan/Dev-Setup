@@ -8,8 +8,9 @@ if [ -z "${BASH_VERSION:-}" ]; then
     exit 1
 fi
 
+set +o posix
 set -euo pipefail
-shopt -s dotglob nullglob
+shopt -s dotglob inherit_errexit nullglob
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 
 DOCKER_CONFIG_FILE="/etc/docker/daemon.json"
@@ -80,7 +81,7 @@ function exec_cmd() {
                     if (!in_string) {
                         if ($i ~ /^-/)
                             style = YELLOW;
-                        else if ($i == "sudo" && idx == 0) {
+                        else if ($i ~ /(^|\/)sudo$/ && idx == 0) {
                             style = UNDERLINE GREEN;
                             post_style = UNDERLINEOFF WHITE;
                         }
@@ -128,8 +129,11 @@ function exec_cmd() {
             END {
                 printf("%s\n", RESET);
             }' >&2 || true
+    else
+        echo "\$ $*" >&2 || true
     fi
-    eval "$@"
+    # Return failures outside `eval` so `bash -c` preserves the EXIT handler's function context.
+    eval "$@" || return "$?"
 }
 
 function cleanup_cmd() {

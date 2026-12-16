@@ -10,6 +10,7 @@ if [ -z "${BASH_VERSION:-}" ]; then
     exit 1
 fi
 
+set +o posix
 set -euo pipefail
 
 function abort() {
@@ -50,6 +51,9 @@ fi
 
 USERNAME="$1"
 shift
+if [[ "${USERNAME}" == "system" ]]; then
+    abort "Username system is reserved for \`/data/system\`."
+fi
 
 if [[ "$#" -eq 0 ]]; then
     abort "Please specify a message to warn the user."

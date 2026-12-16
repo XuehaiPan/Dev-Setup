@@ -1,7 +1,7 @@
 #!/bin/bash
 #
-# Bootstrap a Debian or Ubuntu server by configuring the host admin and building the home directory
-# template for new accounts.
+# Configure the host admin and build the home directory template for new accounts on
+# Debian or Ubuntu. Move local Docker storage on systemd hosts when possible.
 #
 # Usage: sudo bin/bootstrap-server [--user USER] [--set-mirrors | --no-set-mirrors] [--edit]
 
@@ -11,12 +11,19 @@ if [ -z "${BASH_VERSION:-}" ]; then
     exit 1
 fi
 
+set +o posix
 set -euo pipefail
-shopt -s dotglob nullglob
+shopt -s dotglob inherit_errexit nullglob
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 
 HOME_ROOT="/home"
 DATA_ROOT="/data"
+SYSTEM_ROOT="${DATA_ROOT}/system"
+SYSTEM_DIRECTORIES=("${SYSTEM_ROOT}" "${SYSTEM_ROOT}/var")
+DOCKER_STORE="/var/lib/docker"
+CONTAINERD_STORE="/var/lib/containerd"
+DOCKER_STORES=("${DOCKER_STORE}" "${CONTAINERD_STORE}")
+DOCKER_BACKUP_PREFIX="/var/lib/.bootstrap-server."
 SKEL_DIR="/etc/skel"
 TEMPLATE_USER="server-admin"
 TEMPLATE_USER_HOME="${HOME_ROOT}/${TEMPLATE_USER}"
@@ -27,6 +34,7 @@ CHECKOUT=""
 CONTAINER=""
 STAGE=""
 CLEANUP_FAILED="0"
+DOCKER_BACKUP=""
 DOCKER_UNITS=()
 declare -A DOCKER_WAS_ACTIVE=() DOCKER_FILE_STATE=()
 
@@ -62,7 +70,7 @@ function exec_cmd() {
                     if (!in_string) {
                         if ($i ~ /^-/)
                             style = YELLOW;
-                        else if ($i == "sudo" && idx == 0) {
+                        else if ($i ~ /(^|\/)sudo$/ && idx == 0) {
                             style = UNDERLINE GREEN;
                             post_style = UNDERLINEOFF WHITE;
                         }
@@ -110,8 +118,11 @@ function exec_cmd() {
             END {
                 printf("%s\n", RESET);
             }' >&2 || true
+    else
+        echo "\$ $*" >&2 || true
     fi
-    eval "$@"
+    # Return failures outside `eval` so `bash -c` preserves the EXIT handler's function context.
+    eval "$@" || return "$?"
 }
 
 # Supply a trusted function and its command tracer to the target Bash process.
@@ -165,14 +176,367 @@ function export_template() {
 }
 
 function cleanup_cmd() {
-    # shellcheck disable=SC2310 # Continue restoring the other units if one cleanup command fails.
+    # shellcheck disable=SC2310 # Continue cleanup after a failed command.
     if ! exec_cmd "$1"; then
         CLEANUP_FAILED="1"
     fi
 }
 
+function check_root_directory() {
+    if [[ -L "$1" || (-e "$1" && (! -d "$1" || ! -O "$1")) ]]; then
+        abort "Expected a root-owned directory at \`$1\`, without a symlink."
+    fi
+}
+
+function prepare_system_directory() {
+    local directory="$1" source="${1#"${SYSTEM_ROOT}"}" mode="755"
+    if [[ -n "${source}" ]]; then
+        mode="$(/usr/bin/stat -Lc %a -- "${source}")"
+    fi
+    exec_cmd "/usr/bin/install -d -o root -g root -m =${mode@Q} -- ${directory@Q}"
+}
+
+# Check one storage parent, or all mounts after stopping the services.
+function check_docker_mounts() {
+    local store filesystems store_device store_root store_mount store_fs_path
+    local parent="" mounts="" device candidate_fs_path mount
+    local -a findmnt=(/usr/bin/findmnt -nr -o "MAJ:MIN,FSROOT,TARGET")
+    local -a mount_filter=() submounts=()
+    if [[ "$#" -gt 0 ]]; then
+        parent="$(/usr/bin/realpath -- "$1")"
+        mount_filter=(--target "$1")
+        submounts=(--submounts)
+    fi
+    for store in "${DOCKER_STORES[@]}"; do
+        if [[ ! -d "${store}" ]]; then
+            continue
+        fi
+        store="$(/usr/bin/realpath -- "${store}")"
+        filesystems="$("${findmnt[@]}" "${submounts[@]}" --target "${store}")" ||
+            abort "Could not inspect the mount for \`${store}\` with \`findmnt\`."
+        if [[ -z "${mounts}" ]]; then
+            mounts="$("${findmnt[@]}" "${mount_filter[@]}")" ||
+                abort "Could not inspect mounts for \`${1:-${store}}\` with \`findmnt\`."
+        fi
+
+        # Preflight compares one parent against the store and its nested mounts.
+        # After shutdown, compare the store against every mount, including binds elsewhere.
+        while read -r store_device store_root store_mount; do
+            printf -v store_root '%b' "${store_root}"
+            printf -v store_mount '%b' "${store_mount}"
+            if [[ "${store}/" == "${store_mount%/}/"* ]]; then
+                store_fs_path="${store_root%/}${store#"${store_mount%/}"}"
+            elif [[ "${store_mount}/" == "${store}/"* ]]; then
+                store_fs_path="${store_root%/}"
+            else
+                continue # unrelated submount of the enclosing filesystem
+            fi
+            while read -r device candidate_fs_path mount; do
+                printf -v candidate_fs_path '%b' "${candidate_fs_path}"
+                printf -v mount '%b' "${mount}"
+                if [[ -n "${parent}" ]]; then
+                    candidate_fs_path="${candidate_fs_path%/}${parent#"${mount%/}"}"
+                fi
+                if [[ "${mount}/" == "${store}/"* ||
+                    ("${device}" == "${store_device}" &&
+                    "${candidate_fs_path}/" == "${store_fs_path}/"*) ]]; then
+                    if [[ -n "${parent}" && "${parent}" != "${mount}" ]]; then
+                        abort "Separate \`$1\` from \`${store}\` before bootstrapping."
+                    fi
+                    abort "Unmount \`${mount}\` before moving \`${store}\`."
+                fi
+            done <<<"${mounts}"
+        done <<<"${filesystems}"
+    done
+}
+
+function check_storage_parent() {
+    local parent="$1" directory
+    shift
+    if [[ "${parent}" != "${DATA_ROOT}" ]]; then
+        check_root_directory "${parent}"
+    fi
+    if [[ ! -d "${parent}" ]]; then
+        return 0
+    fi
+    # Never change the permissions of an ancestor or a store through a bind mount.
+    for directory in "/" "/var" "/var/lib" "${DOCKER_STORES[@]}" "$@"; do
+        if [[ "${parent}" -ef "${directory}" ]]; then
+            abort "Separate \`${parent}\` from \`${directory}\` before bootstrapping."
+        fi
+    done
+    check_docker_mounts "${parent}"
+}
+
+function warn_incomplete_cleanup() {
+    echo "A backup from a verified migration remains at \`$1\`. Inspect it before removal." >&2
+}
+
+function check_storage_paths() {
+    local parent directory
+    local -a parents=()
+    for directory in "${DOCKER_BACKUP_PREFIX}"*; do
+        if [[ ! -d "${directory}" ]]; then
+            continue
+        fi
+        if [[ "${directory}" == *.cleanup ]]; then
+            warn_incomplete_cleanup "${directory}"
+            continue
+        fi
+        # An unfinished move can leave the only original store here.
+        abort "Unresolved Docker storage backup at \`${directory}\`." \
+            "Inspect both stores and their configuration before retrying."
+    done
+    for parent in "${DATA_ROOT}" "${SYSTEM_DIRECTORIES[@]}"; do
+        check_storage_parent "${parent}" "${parents[@]}"
+        parents+=("${parent}")
+    done
+}
+
+function stop_docker_services() {
+    # shellcheck disable=SC2310 # A failed stop must also interrupt rollback.
+    exec_cmd "/usr/bin/systemctl stop -- ${DOCKER_UNITS[*]@Q}" ||
+        abort "Could not stop Docker and containerd. Leaving storage in place."
+}
+
+# Keep the originals together and stage each replacement beside its configuration file.
+function stage_config_file() {
+    local config="$1"
+    if [[ -L "${config}" || (-e "${config}" && ! -f "${config}") ]]; then
+        abort "Expected a regular file at \`${config}\`."
+    fi
+    /bin/mkdir -p -- "${config%/*}"
+    # Register the path in the same command that creates it, before signal traps run.
+    STAGED_CONFIGS["${config}"]="$(/usr/bin/mktemp -- "${config%/*}/.bootstrap-server.XXXXXXXX")"
+    if [[ -f "${config}" ]]; then
+        /bin/cp --preserve=all -- "${config}" "${DOCKER_BACKUP}/"
+        /bin/cp --attributes-only --preserve=all -- "${config}" "${STAGED_CONFIGS["${config}"]}"
+    fi
+}
+
+function stage_docker_config() {
+    local config="/etc/docker/daemon.json" input="/dev/null" output
+    stage_config_file "${config}"
+    output="${STAGED_CONFIGS["${config}"]}"
+    if [[ -s "${config}" ]]; then
+        input="${config}"
+    fi
+    /usr/bin/jq -s --arg old "${DOCKER_STORE}" --arg new "${SYSTEM_ROOT}${DOCKER_STORE}" '
+        if length == 0 then {}
+        elif length == 1 and (.[0] | type == "object") then .[0]
+        else error("Expected a single Docker configuration object.")
+        end |
+        if has("data-root") and .["data-root"] != $old
+        then error("Check the custom `data-root` in the Docker configuration.")
+        else .["data-root"] = $new
+        end
+    ' "${input}" >"${output}"
+    /usr/bin/dockerd --validate --config-file "${output}" ||
+        abort "Check \`${config}\` and support for \`dockerd --validate\`."
+}
+
+function read_containerd_root() {
+    # Read the effective root after containerd has processed imports and defaults.
+    /usr/bin/containerd --config "$1" config dump | /usr/bin/awk '
+        /^root[[:space:]]*=/ {
+            sub(/^root[[:space:]]*=[[:space:]]*./, "")
+            sub(/.$/, "")
+            print
+        }
+    '
+}
+
+function stage_containerd_config() {
+    local config="/etc/containerd/config.toml" target="${SYSTEM_ROOT}${CONTAINERD_STORE}" output root
+    stage_config_file "${config}"
+    output="${STAGED_CONFIGS["${config}"]}"
+    if [[ ! -s "${config}" ]]; then
+        printf 'version = 2\nroot = "%s"\n' "${target}" >"${output}"
+    else
+        root="$(read_containerd_root "${config}")"
+        if [[ "${root}" != "${CONTAINERD_STORE}" ]]; then
+            abort "Check the custom \`root\` in \`${config}\` before moving containerd storage."
+        fi
+
+        # Only the part before the first TOML table can contain the top-level root key.
+        /usr/bin/awk -v root="${target}" '
+            BEGIN { print "root = \"" root "\"" }
+            /^[[:space:]]*\[/ { table = 1 }
+            !table && /^[[:space:]]*(root|"root"|\047root\047)[[:space:]]*=/ { next }
+            { print }
+        ' "${config}" >"${output}"
+    fi
+    root="$(read_containerd_root "${output}")"
+    if [[ "${root}" != "${target}" ]]; then
+        abort "Containerd did not select \`${target}\`. Check \`${config}\` and its imports."
+    fi
+}
+
+function prepare_docker_storage() {
+    local parent="${SYSTEM_ROOT}/var/lib" store
+    for store in "${DOCKER_STORES[@]}"; do
+        check_root_directory "${store}"
+    done
+    check_storage_parent "${parent}" "${DATA_ROOT}" "${SYSTEM_DIRECTORIES[@]}"
+    stage_docker_config
+    stage_containerd_config
+    prepare_system_directory "${parent}"
+}
+
+# Stop both daemons before copying. No other process writes to these paths during bootstrap.
+function copy_docker_stores() {
+    local store target changes
+    for store in "${DOCKER_STORES[@]}"; do
+        target="${SYSTEM_ROOT}${store}"
+        # A signal can run the exit trap as soon as `mkdir` returns.
+        NEW_STORES+=("${target}")
+        exec_cmd "/bin/mkdir -m 0700 -- ${target@Q}"
+        if [[ ! -d "${store}" ]]; then
+            continue
+        fi
+        exec_cmd "/usr/bin/rsync -aHAXS --numeric-ids -- ${store@Q}/ ${target@Q}/"
+        # Dry-run with `--delete` also detects extra files without removing them.
+        changes="$(
+            /usr/bin/rsync -aHAX --numeric-ids --dry-run --checksum --itemize-changes --delete \
+                -- "${store}/" "${target}/" | /usr/bin/awk 'NR == 1'
+        )"
+        if [[ -n "${changes}" ]]; then
+            abort "Could not verify the copy of \`${store}\`." \
+                "The first \`rsync\` difference is \`${changes}\`."
+        fi
+    done
+}
+
+function publish_docker_storage() {
+    local store config candidate
+    for store in "${DOCKER_STORES[@]}"; do
+        if [[ -d "${store}" ]]; then
+            exec_cmd "/bin/mv -- ${store@Q} ${DOCKER_BACKUP@Q}/"
+        fi
+    done
+    for config in "${!STAGED_CONFIGS[@]}"; do
+        candidate="${STAGED_CONFIGS["${config}"]}"
+        exec_cmd "/bin/mv -fT -- ${candidate@Q} ${config@Q}"
+    done
+    for store in "${DOCKER_STORES[@]}"; do
+        exec_cmd "/bin/ln -sT -- ${SYSTEM_ROOT@Q}${store@Q} ${store@Q}"
+    done
+}
+
+# Runs in the migration subshell, before the outer exit trap restores service state.
+function rollback_docker_storage() {
+    local status="$1" store config candidate original target
+    # A signal can arrive after the verified backup was renamed but before the trap was cleared.
+    if [[ ! -d "${DOCKER_BACKUP}" ]]; then
+        exit "${status}"
+    fi
+    if [[ -n "${START_ATTEMPTED}" ]]; then
+        stop_docker_services
+        check_docker_mounts
+    fi
+    for config in "${!STAGED_CONFIGS[@]}"; do
+        candidate="${STAGED_CONFIGS["${config}"]}"
+        if [[ -z "${candidate}" ]]; then
+            continue # `mktemp` failed before staging began
+        fi
+        original="${DOCKER_BACKUP}/${config##*/}"
+        if [[ -f "${candidate}" ]]; then
+            # Publication failed or never started. The original file is still in place.
+            cleanup_cmd "/bin/rm -f -- ${candidate@Q} ${original@Q}"
+        elif [[ -f "${original}" ]]; then
+            cleanup_cmd "/bin/mv -fT -- ${original@Q} ${config@Q}"
+        else
+            cleanup_cmd "/usr/bin/unlink -- ${config@Q}"
+        fi
+    done
+    for store in "${DOCKER_STORES[@]}"; do
+        if [[ -L "${store}" && "${store}" -ef "${SYSTEM_ROOT}${store}" ]]; then
+            cleanup_cmd "/usr/bin/unlink -- ${store@Q}"
+        fi
+        original="${DOCKER_BACKUP}/${store##*/}"
+        if [[ -d "${original}" ]]; then
+            cleanup_cmd "/bin/mv -T -- ${original@Q} ${store@Q}"
+        fi
+    done
+    # No workloads run during bootstrap. Discard only this attempt's copies after restoration.
+    if [[ "${CLEANUP_FAILED}" -eq 0 ]]; then
+        for target in "${NEW_STORES[@]}"; do
+            if [[ -d "${target}" ]]; then
+                cleanup_cmd "/usr/bin/find ${target@Q} -xdev -depth -delete"
+            fi
+        done
+    fi
+    if [[ "${CLEANUP_FAILED}" -eq 0 ]]; then
+        cleanup_cmd "/bin/rmdir -- ${DOCKER_BACKUP@Q}"
+    fi
+    if [[ "${CLEANUP_FAILED}" -ne 0 || "${status}" -ge 128 ]]; then
+        exit "${status}"
+    fi
+    echo "==> Skipping storage migration. Keeping the original Docker and containerd paths." >&2
+    exit 0
+}
+
+function configure_docker_storage() {
+    local store target docker_root cleanup_dir
+    # Completed runs and partial layouts both leave the existing stores in place.
+    for store in "${DOCKER_STORES[@]}"; do
+        target="${SYSTEM_ROOT}${store}"
+        if [[ -L "${store}" ]]; then
+            echo "==> Skipping storage migration. \`${store}\` is already a symlink."
+            return 0
+        fi
+        if [[ -e "${target}" || -L "${target}" ]]; then
+            echo "==> Skipping storage migration. \`${target}\` already exists." >&2
+            return 0
+        fi
+    done
+
+    # The outer exit trap can see this directory even if the migration subshell exits abruptly.
+    if ! DOCKER_BACKUP="$(/usr/bin/mktemp -d -- "${DOCKER_BACKUP_PREFIX}XXXXXXXX")"; then
+        echo "==> Skipping storage migration. Could not create a backup in \`/var/lib\`." >&2
+        return 0
+    fi
+    (
+        # Bash can unwind function locals before running the EXIT trap on an error.
+        # Keep rollback state in the subshell so it survives that unwind.
+        START_ATTEMPTED=""
+        NEW_STORES=()
+        declare -gA STAGED_CONFIGS=()
+        trap 'rollback_docker_storage "$?"' EXIT
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        prepare_docker_storage
+        stop_docker_services
+        check_docker_mounts
+        copy_docker_stores
+        publish_docker_storage
+        START_ATTEMPTED="true"
+        exec_cmd "/usr/bin/systemctl start -- containerd.service docker.service"
+        /usr/bin/systemctl is-active --quiet -- containerd.service ||
+            abort "Containerd failed to start."
+        docker_root="$(
+            /usr/bin/docker --host=unix:///var/run/docker.sock info --format '{{.DockerRootDir}}'
+        )" || abort "Could not verify local Docker storage with \`docker info\`."
+        if [[ ! "${docker_root}" -ef "${SYSTEM_ROOT}${DOCKER_STORE}" ]]; then
+            abort "Unexpected Docker storage directory \`${docker_root}\`."
+        fi
+
+        # Until the rename succeeds, the originals are intact and safe to restore.
+        cleanup_dir="${DOCKER_BACKUP}.cleanup"
+        exec_cmd "/bin/mv -T -- ${DOCKER_BACKUP@Q} ${cleanup_dir@Q}"
+        trap - EXIT
+        echo "==> Verified Docker and containerd storage. Removing migration backups ..."
+        # shellcheck disable=SC2310 # Report a cleanup failure and continue building the template.
+        exec_cmd "/usr/bin/find ${cleanup_dir@Q} -xdev -depth -delete" ||
+            warn_incomplete_cleanup "${cleanup_dir}"
+    )
+    # A successful subshell verified the move or restored the original stores.
+    DOCKER_BACKUP=""
+}
+
 function cleanup() {
-    local status="$?" unit file_state
+    local status="$?" unit file_state restart="true"
     cleanup_cmd "cd -- /"
     if [[ -n "${CHECKOUT}" ]]; then
         cleanup_cmd "${AS_HOST_USER} /usr/bin/find ${CHECKOUT@Q} -depth -delete"
@@ -182,6 +546,11 @@ function cleanup() {
     fi
     if [[ -n "${STAGE}" ]]; then
         cleanup_cmd "/usr/bin/find ${STAGE@Q} -depth -delete"
+    fi
+    if [[ -n "${DOCKER_BACKUP}" && -d "${DOCKER_BACKUP}" ]]; then
+        restart=""
+        CLEANUP_FAILED="1"
+        echo "Inspect \`${DOCKER_BACKUP}\` before restarting Docker or containerd." >&2
     fi
     for unit in "${DOCKER_UNITS[@]}"; do
         if ! file_state="$(
@@ -195,7 +564,7 @@ function cleanup() {
                 if [[ -z "${DOCKER_WAS_ACTIVE["${unit}"]}" ]]; then
                     cleanup_cmd "/usr/bin/systemctl stop -- ${unit@Q}"
                 fi
-            elif [[ -n "${DOCKER_WAS_ACTIVE["${unit}"]}" ]]; then
+            elif [[ -n "${restart}" && -n "${DOCKER_WAS_ACTIVE["${unit}"]}" ]]; then
                 cleanup_cmd "/usr/bin/systemctl start -- ${unit@Q}"
             fi
         fi
@@ -268,6 +637,10 @@ while [[ "$#" -gt 0 ]]; do
     esac
 done
 
+if [[ "${HOST_USER}" == "system" ]]; then
+    abort "Username system is reserved for \`${SYSTEM_ROOT}\`."
+fi
+
 ID=""
 VERSION_ID=""
 if [[ -r "/etc/os-release" ]]; then
@@ -310,6 +683,8 @@ fi
 if [[ -n "${EDIT}" && ! -t 0 ]]; then
     abort "Run \`--edit\` from an interactive terminal."
 fi
+
+check_storage_paths
 
 if [[ -z "${MIRROR_OPTION}" ]]; then
     MIRROR_OPTION="--no-set-mirrors"
@@ -355,8 +730,9 @@ PACKAGES=(
     procps sed tar unzip wget xz-utils zsh
 )
 exec_cmd "/usr/bin/apt-get install --yes --no-install-recommends \
-    ${PACKAGES[*]} adduser mount perl rsync uidmap util-linux"
+    ${PACKAGES[*]} adduser jq mount perl rsync uidmap util-linux"
 
+# Preserve the initial unit state across installation and the template build.
 if [[ -d "/run/systemd/system" && -x "/usr/bin/systemctl" ]]; then
     DOCKER_UNITS=(docker.service docker.socket containerd.service)
 fi
@@ -385,6 +761,11 @@ exec_cmd "${HOST_SUDO} /bin/mkdir -p /"
 exec_cmd "${AS_HOST_USER} /bin/bash setup.sh ${DEV_SETUP_OPTIONS[*]}"
 script_with_exec_cmd configure_user_home | exec_cmd "${AS_HOST_USER} /bin/bash -seuo pipefail"
 
+echo "==> Preparing system storage under \`${SYSTEM_ROOT}\` ..."
+for DIRECTORY in "${SYSTEM_DIRECTORIES[@]}"; do
+    prepare_system_directory "${DIRECTORY}"
+done
+
 echo "==> Setting up Docker ..."
 for UNIT in "${DOCKER_UNITS[@]}"; do
     case "${DOCKER_FILE_STATE["${UNIT}"]}" in
@@ -403,7 +784,12 @@ if [[ ! -x "/usr/bin/docker" || "${DOCKER_SERVICE_LOAD_STATE}" == "not-found" ]]
     exec_cmd "/usr/bin/curl -fsSL -- https://get.docker.com | /bin/sh -s -- --no-autostart"
 fi
 if [[ "${#DOCKER_UNITS[@]}" -gt 0 ]]; then
+    echo "==> Checking Docker and containerd storage for \`${SYSTEM_ROOT}\` ..."
+    configure_docker_storage
+    # The template still needs Docker if migration was skipped or rolled back.
     exec_cmd "/usr/bin/systemctl start -- docker.service"
+else
+    echo "==> Skipping storage migration. No local systemd instance." >&2
 fi
 if ! /usr/bin/docker info >/dev/null; then
     abort "Cannot reach the Docker daemon. Check \`docker context show\` and \`docker info\` with the same privileges and environment as the bootstrap."
@@ -449,7 +835,7 @@ exec_cmd "/usr/bin/docker exec ${AS_TEMPLATE_USER[*]@Q} ${CONTAINER@Q} \
     ${TEMPLATE_USER_HOME@Q}/Miniforge3/bin/conda clean --all --yes"
 
 echo "==> Copying the template to \`${SKEL_DIR}\` ..."
-STAGE="$(exec_cmd "/usr/bin/mktemp -d -- ${DATA_ROOT@Q}/.bootstrap-server.XXXXXXXX")"
+STAGE="$(exec_cmd "/usr/bin/mktemp -d -- ${SYSTEM_ROOT@Q}/var/.bootstrap-server.XXXXXXXX")"
 script_with_exec_cmd export_template | exec_cmd "/usr/bin/docker exec -i ${AS_TEMPLATE_USER[*]@Q} \
     ${CONTAINER@Q} /bin/bash -seuo pipefail | \
     /bin/tar --extract --file=- --directory=${STAGE@Q} \

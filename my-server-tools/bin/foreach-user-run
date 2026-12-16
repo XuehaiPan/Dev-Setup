@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Run a Bash expression in each local user's home directory.
+# Run a Bash expression in each eligible local user's home directory.
 #
 # Usage: sudo bin/foreach-user-run [--keep-going] [--] 'COMMAND'
 
@@ -10,6 +10,7 @@ if [ -z "${BASH_VERSION:-}" ]; then
     exit 1
 fi
 
+set +o posix
 set -euo pipefail
 shopt -s dotglob nullglob
 
@@ -87,7 +88,7 @@ FIRST_FAILURE=0
 FAILURES=()
 for HOME_DIR in "${HOME_ROOT}"/*; do
     USERNAME="${HOME_DIR##*/}"
-    if [[ ! -d "${HOME_DIR}" || "${USERNAME}" == "lost+found" ||
+    if [[ ! -d "${HOME_DIR}" || "${USERNAME}" == "lost+found" || "${USERNAME}" == "system" ||
         "${ACCOUNT_HOMES["${USERNAME}"]:-}" != "${HOME_DIR}" ]]; then
         continue
     fi
@@ -131,4 +132,4 @@ if [[ "${FIRST_FAILURE}" -ne 0 ]]; then
     printf '    %s\n' "${FAILURES[@]}" >&2
     exit "${FIRST_FAILURE}"
 fi
-echo "==> Successfully ran command as each user."
+echo "==> Successfully ran command as each eligible user."

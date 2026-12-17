@@ -225,36 +225,53 @@ function wait_for() {
 }
 
 function get_latest_version() {
-    # Usage: get_latest_version repo timeout
-    local REPO="$1" VERSION=""
-    local URL="https://api.github.com/repos/${REPO}/releases/latest"
-    local TIMEOUT="${2:-150}"
-    local TIME=0 INTERVAL=1 t
+    # Usage: get_latest_version repo [timeout]
+    local repo="$1" version
+    # Callers interpolate the tag into download commands evaluated by `exec_cmd`.
+    local version_pattern='^v?[0-9]+(\.[0-9]+)+$'
+    local url="https://api.github.com/repos/${repo}/releases/latest"
+    local timeout="${2:-150}" elapsed=0 interval=0
 
-    echo "Checking latest version of ${REPO}..." >&2
-    if [[ -x "$(command -v gh)" ]] && gh auth status &>/dev/null; then
-        gh release list --repo="${REPO}" --limit=1 --json tagName --jq '.[].tagName'
-        return "$?"
+    echo "Checking latest version of ${repo}..." >&2
+    # Encode control characters before Bash can strip them from the tag.
+    if [[ -x "$(command -v gh)" ]] &&
+        version="$(
+            gh release list --repo="${repo}" --limit=1 --json tagName \
+                --jq '.[].tagName | @uri' 2>/dev/null
+        )" &&
+        [[ "${version}" =~ ${version_pattern} ]]; then
+        echo "${version}"
+        return 0
     fi
-    while true; do
-        ((TIME > 0)) && echo "Retrying..." >&2
 
-        VERSION="$(
-            curl --silent --connect-timeout 10 "${URL}" |
-                grep '"tag_name":' |
-                sed -E 's/^.*: *"([^"]+)",?$/\1/'
-        )"
-        if [[ -n "${VERSION}" ]] || ((TIME >= TIMEOUT)); then
-            break
+    if [[ ! -x "$(command -v jq)" ]]; then
+        echo "Cannot check releases for ${repo} without \`jq\`." >&2
+        return 1
+    fi
+
+    # Always make the first request, even when the retry timeout is zero.
+    while ((interval == 0 || elapsed < timeout)); do
+        if ((interval == 0)); then
+            interval=1
+        else
+            wait_for "${interval}" "Failed to find latest release of ${repo}."
+            elapsed="$((elapsed + interval))"
+            interval="$((interval * 2))"
+            echo "Retrying..." >&2
         fi
 
-        wait_for "${INTERVAL}" "Failed to find latest release of ${REPO}."
-        TIME="$((TIME + INTERVAL))"
-        INTERVAL="$((INTERVAL * 2))"
+        if version="$(
+            set -o pipefail
+            curl --silent --connect-timeout 10 "${url}" |
+                jq -ers 'select(length == 1) | .[0].tag_name | strings | @uri'
+        )" && [[ "${version}" =~ ${version_pattern} ]]; then
+            echo "${version}"
+            return 0
+        fi
     done
 
-    echo "${VERSION}"
-    [[ -n "${VERSION}" ]]
+    echo "Failed to find a valid release tag for ${repo}." >&2
+    return 1
 }
 
 function check_binary() {
@@ -342,8 +359,11 @@ if have_sudo_access; then
     if [[ "$(uname -m)" == "aarch64" || "$(uname -m)" == "arm64" ]]; then
         ARCH="arm64"
     fi
-    exec_cmd "${PACKAGE_SUDO} apt-get install bash-completion curl git git-lfs vim tmux --yes"
-    exec_cmd "${PACKAGE_SUDO} apt-get install ranger highlight shellcheck git-extras jq --yes"
+    exec_cmd "${PACKAGE_SUDO} apt-get install bash-completion curl git git-lfs jq vim tmux --yes"
+    exec_cmd "${PACKAGE_SUDO} apt-get install ranger file less unzip highlight shellcheck git-extras --yes --no-install-recommends"
+    if [[ -n "$(apt-cache search '^gh$' --names-only)" ]]; then
+        exec_cmd "${PACKAGE_SUDO} apt-get install gh --yes"
+    fi
     if [[ -n "$(apt-cache search '^eza$' --names-only)" ]]; then
         exec_cmd "${PACKAGE_SUDO} apt-get install eza --yes"
     fi
@@ -394,7 +414,7 @@ if have_sudo_access; then
     exec_cmd "sudo mv -f \"${TMP_DIR}/diff-so-fancy\" /usr/local/bin/diff-so-fancy"
     exec_cmd 'sudo chmod 755 /usr/local/bin/diff-so-fancy'
     exec_cmd 'sudo chown root:root /usr/local/bin/diff-so-fancy'
-    exec_cmd "${PACKAGE_SUDO} apt-get install htop ssh net-tools atool tree colordiff xclip --yes"
+    exec_cmd "${PACKAGE_SUDO} apt-get install htop ssh net-tools atool tree colordiff xclip fontconfig --yes"
     exec_cmd "${PACKAGE_SUDO} apt-get install make cmake build-essential gcc g++ gdb --yes"
     exec_cmd "${PACKAGE_SUDO} apt-get install clang clang-format llvm lldb --yes"
     exec_cmd "${PACKAGE_SUDO} apt-get install ruby-full perl libssl-dev libreadline-dev libyaml-dev zlib1g-dev --yes"

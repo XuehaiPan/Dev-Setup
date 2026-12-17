@@ -188,6 +188,7 @@ The following packages will be setup:
 | [eza](https://github.com/eza-community/eza)                                                                                      |   ✔   |      ✔       |       ✔       |
 |                                                                                                                                  |       |              |               |
 | [git](https://git-scm.com) & [git-lfs](https://git-lfs.github.com)                                                               |   ✔   |      ✔       |       ✔       |
+| [gh](https://cli.github.com/)                                                                                                    |   ✔   |      ✔       |       ✔       |
 | [vim](https://www.vim.org) & [vim-plug](https://github.com/junegunn/vim-plug)                                                    |   ✔   |      ✔       |       ✔       |
 | [tmux](https://github.com/tmux/tmux/wiki) & [oh-my-tmux](https://github.com/gpakosz/.tmux)                                       |   ✔   |      ✔       |       ✔       |
 | [reattach-to-user-namespace](https://github.com/ChrisJohnsen/tmux-MacOSX-pasteboard) / [xclip](https://github.com/astrand/xclip) |   ✔   |      ✔       |       ✔       |

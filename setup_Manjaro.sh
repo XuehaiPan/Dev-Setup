@@ -171,18 +171,18 @@ function have_sudo_access() {
         return 1
     fi
 
-    local -a SUDO=("/usr/bin/sudo")
+    local -a sudo_cmd=("/usr/bin/sudo")
     if [[ -n "${SUDO_ASKPASS-}" ]]; then
-        SUDO+=("-A")
+        sudo_cmd+=("-A")
     fi
     if [[ -n "${NONINTERACTIVE-}" ]]; then
-        SUDO+=("-n")
+        sudo_cmd+=("-n")
     fi
 
     if [[ -z "${HAVE_SUDO_ACCESS-}" ]]; then
         echo -e "${BOLD}${BLUE}==> ${WHITE}Checking sudo access (press ${YELLOW}Ctrl+C${WHITE} to run as normal user).${RESET}" >&2
         # Probe the command itself because `sudo -v` can require a password with `NOPASSWD`.
-        exec_cmd "${SUDO[*]} mkdir -p /"
+        exec_cmd "${sudo_cmd[*]} /bin/mkdir -p /"
         HAVE_SUDO_ACCESS="$?"
     fi
 
@@ -1188,9 +1188,9 @@ function have_sudo_access() {
         return 1
     fi
 
-    local -a SUDO=("/usr/bin/sudo")
+    local -a sudo_cmd=("/usr/bin/sudo")
     if [[ -n "${SUDO_ASKPASS-}" ]]; then
-        SUDO+=("-A")
+        sudo_cmd+=("-A")
     fi
 
     if [[ -z "${__HAVE_SUDO_ACCESS-}" ]]; then
@@ -1200,7 +1200,8 @@ function have_sudo_access() {
         local BLUE="\033[34m"
         local WHITE="\033[37m"
         echo -e "${BOLD}${BLUE}==> ${WHITE}Checking sudo access (press ${YELLOW}Ctrl+C${WHITE} to run as normal user).${RESET}" >&2
-        exec_cmd "${SUDO[*]} -v && ${SUDO[*]} -l mkdir &>/dev/null"
+        # Probe the command itself because `sudo -v` can require a password with `NOPASSWD`.
+        exec_cmd "${sudo_cmd[*]} /bin/mkdir -p /"
         __HAVE_SUDO_ACCESS="$?"
     fi
 
@@ -1417,30 +1418,6 @@ function available_cuda_devices() {
     )
 
     echo "${available}"
-}
-
-function auto_reannounce_trackers() {
-    local TIMES="${1:-60}"
-    local INTERVAL="${2:-60}"
-    local TORRENT CMD t r
-
-    echo -ne "\033[?25l"
-
-    for ((t = 0; t <= TIMES; ++t)); do
-        if ((t % 5 != 0)); then
-            TORRENT="active"
-        else
-            TORRENT="all"
-        fi
-        CMD="transmission-remote --torrent ${TORRENT} --reannounce"
-        eval "${CMD}" 1>/dev/null
-        for ((r = INTERVAL - 1; r >= 0; --r)); do
-            echo -ne "${CMD} (${t}/${TIMES}, next reannounce in ${r}s)\033[K\r"
-            sleep 1
-        done
-    done
-
-    echo -ne "\033[K\033[?25h"
 }
 
 function pykill() {

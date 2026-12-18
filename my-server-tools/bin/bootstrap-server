@@ -200,7 +200,7 @@ function prepare_system_directory() {
 function check_docker_mounts() {
     local store filesystems store_device store_root store_mount store_fs_path
     local parent="" mounts="" device candidate_fs_path mount
-    local -a findmnt=(/usr/bin/findmnt -nr -o "MAJ:MIN,FSROOT,TARGET")
+    local -a findmnt=(/bin/findmnt -nr -o "MAJ:MIN,FSROOT,TARGET")
     local -a mount_filter=() submounts=()
     if [[ "$#" -gt 0 ]]; then
         parent="$(/usr/bin/realpath -- "$1")"
@@ -295,7 +295,7 @@ function check_storage_paths() {
 
 function stop_docker_services() {
     # shellcheck disable=SC2310 # A failed stop must also interrupt rollback.
-    exec_cmd "/usr/bin/systemctl stop -- ${DOCKER_UNITS[*]@Q}" ||
+    exec_cmd "/bin/systemctl stop -- ${DOCKER_UNITS[*]@Q}" ||
         abort "Could not stop Docker and containerd. Leaving storage in place."
 }
 
@@ -307,7 +307,7 @@ function stage_config_file() {
     fi
     /bin/mkdir -p -- "${config%/*}"
     # Register the path in the same command that creates it, before signal traps run.
-    STAGED_CONFIGS["${config}"]="$(/usr/bin/mktemp -- "${config%/*}/.bootstrap-server.XXXXXXXX")"
+    STAGED_CONFIGS["${config}"]="$(/bin/mktemp -- "${config%/*}/.bootstrap-server.XXXXXXXX")"
     if [[ -f "${config}" ]]; then
         /bin/cp --preserve=all -- "${config}" "${DOCKER_BACKUP}/"
         /bin/cp --attributes-only --preserve=all -- "${config}" "${STAGED_CONFIGS["${config}"]}"
@@ -492,7 +492,7 @@ function configure_docker_storage() {
     done
 
     # The outer exit trap can see this directory even if the migration subshell exits abruptly.
-    if ! DOCKER_BACKUP="$(/usr/bin/mktemp -d -- "${DOCKER_BACKUP_PREFIX}XXXXXXXX")"; then
+    if ! DOCKER_BACKUP="$(/bin/mktemp -d -- "${DOCKER_BACKUP_PREFIX}XXXXXXXX")"; then
         echo "==> Skipping storage migration. Could not create a backup in \`/var/lib\`." >&2
         return 0
     fi
@@ -512,8 +512,8 @@ function configure_docker_storage() {
         copy_docker_stores
         publish_docker_storage
         START_ATTEMPTED="true"
-        exec_cmd "/usr/bin/systemctl start -- containerd.service docker.service"
-        /usr/bin/systemctl is-active --quiet -- containerd.service ||
+        exec_cmd "/bin/systemctl start -- containerd.service docker.service"
+        /bin/systemctl is-active --quiet -- containerd.service ||
             abort "Containerd failed to start."
         docker_root="$(
             /usr/bin/docker --host=unix:///var/run/docker.sock info --format '{{.DockerRootDir}}'
@@ -554,38 +554,38 @@ function cleanup() {
     fi
     for unit in "${DOCKER_UNITS[@]}"; do
         if ! file_state="$(
-            /usr/bin/systemctl show --property=UnitFileState --value -- "${unit}"
+            /bin/systemctl show --property=UnitFileState --value -- "${unit}"
         )"; then
             CLEANUP_FAILED="1"
             continue
         fi
         if [[ -n "${file_state}" ]]; then
-            if /usr/bin/systemctl is-active --quiet -- "${unit}"; then
+            if /bin/systemctl is-active --quiet -- "${unit}"; then
                 if [[ -z "${DOCKER_WAS_ACTIVE["${unit}"]}" ]]; then
-                    cleanup_cmd "/usr/bin/systemctl stop -- ${unit@Q}"
+                    cleanup_cmd "/bin/systemctl stop -- ${unit@Q}"
                 fi
             elif [[ -n "${restart}" && -n "${DOCKER_WAS_ACTIVE["${unit}"]}" ]]; then
-                cleanup_cmd "/usr/bin/systemctl start -- ${unit@Q}"
+                cleanup_cmd "/bin/systemctl start -- ${unit@Q}"
             fi
         fi
         if [[ "${file_state}" == "${DOCKER_FILE_STATE["${unit}"]}" ]]; then
             continue
         fi
         case "${DOCKER_FILE_STATE["${unit}"]}" in
-            masked) cleanup_cmd "/usr/bin/systemctl mask -- ${unit@Q}" ;;
-            masked-runtime) cleanup_cmd "/usr/bin/systemctl mask --runtime -- ${unit@Q}" ;;
+            masked) cleanup_cmd "/bin/systemctl mask -- ${unit@Q}" ;;
+            masked-runtime) cleanup_cmd "/bin/systemctl mask --runtime -- ${unit@Q}" ;;
             "" | disabled | enabled | enabled-runtime)
                 # Package installation can enable units even when the bootstrap only starts them.
                 case "${file_state}" in
-                    enabled) cleanup_cmd "/usr/bin/systemctl disable -- ${unit@Q}" ;;
+                    enabled) cleanup_cmd "/bin/systemctl disable -- ${unit@Q}" ;;
                     enabled-runtime)
-                        cleanup_cmd "/usr/bin/systemctl disable --runtime -- ${unit@Q}"
+                        cleanup_cmd "/bin/systemctl disable --runtime -- ${unit@Q}"
                         ;;
                     *) ;;
                 esac
                 case "${DOCKER_FILE_STATE["${unit}"]}" in
-                    enabled) cleanup_cmd "/usr/bin/systemctl enable -- ${unit@Q}" ;;
-                    enabled-runtime) cleanup_cmd "/usr/bin/systemctl enable --runtime -- ${unit@Q}" ;;
+                    enabled) cleanup_cmd "/bin/systemctl enable -- ${unit@Q}" ;;
+                    enabled-runtime) cleanup_cmd "/bin/systemctl enable --runtime -- ${unit@Q}" ;;
                     *) ;;
                 esac
                 ;;
@@ -733,15 +733,15 @@ exec_cmd "/usr/bin/apt-get install --yes --no-install-recommends \
     ${PACKAGES[*]} adduser jq mount perl rsync uidmap util-linux"
 
 # Preserve the initial unit state across installation and the template build.
-if [[ -d "/run/systemd/system" && -x "/usr/bin/systemctl" ]]; then
+if [[ -d "/run/systemd/system" && -x "/bin/systemctl" ]]; then
     DOCKER_UNITS=(docker.service docker.socket containerd.service)
 fi
 for UNIT in "${DOCKER_UNITS[@]}"; do
     DOCKER_FILE_STATE["${UNIT}"]="$(
-        /usr/bin/systemctl show --property=UnitFileState --value -- "${UNIT}"
+        /bin/systemctl show --property=UnitFileState --value -- "${UNIT}"
     )"
     DOCKER_WAS_ACTIVE["${UNIT}"]=""
-    if /usr/bin/systemctl is-active --quiet -- "${UNIT}"; then
+    if /bin/systemctl is-active --quiet -- "${UNIT}"; then
         DOCKER_WAS_ACTIVE["${UNIT}"]="true"
     fi
 done
@@ -752,7 +752,7 @@ trap "exit 143" TERM
 
 echo "==> Running Dev-Setup as ${HOST_USER} ..."
 exec_cmd "cd -- ${HOST_HOME@Q}"
-CHECKOUT="$(exec_cmd "${AS_HOST_USER} /usr/bin/mktemp -d -- /tmp/Dev-Setup.XXXXXXXX")"
+CHECKOUT="$(exec_cmd "${AS_HOST_USER} /bin/mktemp -d -- /tmp/Dev-Setup.XXXXXXXX")"
 exec_cmd "${AS_HOST_USER} /usr/bin/git clone -- \
     https://github.com/XuehaiPan/Dev-Setup.git ${CHECKOUT@Q}"
 exec_cmd "cd -- ${CHECKOUT@Q}"
@@ -769,15 +769,15 @@ done
 echo "==> Setting up Docker ..."
 for UNIT in "${DOCKER_UNITS[@]}"; do
     case "${DOCKER_FILE_STATE["${UNIT}"]}" in
-        masked) exec_cmd "/usr/bin/systemctl unmask -- ${UNIT@Q}" ;;
-        masked-runtime) exec_cmd "/usr/bin/systemctl unmask --runtime -- ${UNIT@Q}" ;;
+        masked) exec_cmd "/bin/systemctl unmask -- ${UNIT@Q}" ;;
+        masked-runtime) exec_cmd "/bin/systemctl unmask --runtime -- ${UNIT@Q}" ;;
         *) ;;
     esac
 done
 DOCKER_SERVICE_LOAD_STATE=""
 if [[ "${#DOCKER_UNITS[@]}" -gt 0 ]]; then
     DOCKER_SERVICE_LOAD_STATE="$(
-        /usr/bin/systemctl show --property=LoadState --value -- docker.service
+        /bin/systemctl show --property=LoadState --value -- docker.service
     )"
 fi
 if [[ ! -x "/usr/bin/docker" || "${DOCKER_SERVICE_LOAD_STATE}" == "not-found" ]]; then
@@ -787,7 +787,7 @@ if [[ "${#DOCKER_UNITS[@]}" -gt 0 ]]; then
     echo "==> Checking Docker and containerd storage for \`${SYSTEM_ROOT}\` ..."
     configure_docker_storage
     # The template still needs Docker if migration was skipped or rolled back.
-    exec_cmd "/usr/bin/systemctl start -- docker.service"
+    exec_cmd "/bin/systemctl start -- docker.service"
 else
     echo "==> Skipping storage migration. No local systemd instance." >&2
 fi
@@ -835,7 +835,7 @@ exec_cmd "/usr/bin/docker exec ${AS_TEMPLATE_USER[*]@Q} ${CONTAINER@Q} \
     ${TEMPLATE_USER_HOME@Q}/Miniforge3/bin/conda clean --all --yes"
 
 echo "==> Copying the template to \`${SKEL_DIR}\` ..."
-STAGE="$(exec_cmd "/usr/bin/mktemp -d -- ${SYSTEM_ROOT@Q}/var/.bootstrap-server.XXXXXXXX")"
+STAGE="$(exec_cmd "/bin/mktemp -d -- ${SYSTEM_ROOT@Q}/var/.bootstrap-server.XXXXXXXX")"
 script_with_exec_cmd export_template | exec_cmd "/usr/bin/docker exec -i ${AS_TEMPLATE_USER[*]@Q} \
     ${CONTAINER@Q} /bin/bash -seuo pipefail | \
     /bin/tar --extract --file=- --directory=${STAGE@Q} \

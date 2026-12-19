@@ -121,29 +121,44 @@ The updater reads `.condarc` from the template. If it is missing and the host ha
 
 ## Set up the NVIDIA driver on a GPU server
 
-Run `setup-nvidia-toolkits` on a native Ubuntu host running systemd. It can provision a fresh node before `nvidia-smi` is available. Choose the command for the driver you want.
+Run `setup-nvidia-toolkits` on a fresh Ubuntu server running systemd or a server whose drivers were installed by [`nvitop`](https://github.com/XuehaiPan/nvitop/blob/main/install-nvidia-driver.sh). Setup does not need `nvidia-smi` on a fresh host. If the machine has a mixed or broken NVIDIA installation, clean it up separately before running setup.
+
+**Drain container workloads first.** Every run stops active `docker.service`, `docker.socket`, and `containerd.service` units before driver setup and starts them again afterward. This can interrupt running containers even when all packages are current.
 
 ```bash
 # Use the default LTS selection.
 sudo bin/setup-nvidia-toolkits
 
-# Choose a Production branch and the server driver family.
-sudo bin/setup-nvidia-toolkits --production-branch --server
+# Use the server driver family on an NVSwitch host.
+sudo bin/setup-nvidia-toolkits --server
+
+# Choose a Production branch.
+sudo bin/setup-nvidia-toolkits --production-branch
 
 # Choose a specific driver package.
 sudo bin/setup-nvidia-toolkits --package=nvidia-driver-580-server-open
 
-# Upgrade the installed driver within its current branch, family, and kernel flavor.
+# Upgrade the installed driver within its current branch, package family, and flavor.
 sudo bin/setup-nvidia-toolkits --upgrade
 ```
 
-**Automatic selection.** The installer uses `jq` to read branch types and release dates from NVIDIA’s JSON feed. From a branch’s first release, it allows one year for Production and three years for LTS. It selects the newest eligible branch APT offers for the chosen driver family and kernel flavor. Use `--server` for the server family and `--open` or `--proprietary` to select the kernel flavor. [NVIDIA release feed](https://docs.nvidia.com/datacenter/tesla/drivers/releases.json)
+**Automatic selection.** The installer uses `jq` to read branch types and release dates from [NVIDIA’s release feed](https://docs.nvidia.com/datacenter/tesla/drivers/releases.json). From a branch’s first release, it allows one year for Production and three years for LTS. It selects the newest eligible branch APT offers for the chosen package family and flavor, skipping packages that already redirect to another branch. Rerunning setup with the default LTS selection can switch branches and purge the previous driver packages.
 
-**Explicit selection.** Use `--package` to choose an available driver package, including one from an older or unlisted branch. This skips the release-feed lookup. You are responsible for that package’s compatibility. APT resolves the patch version. A normal run keeps the installed version if the selected package is already present. Use `--upgrade` to request an update. If APT cannot resolve the selection, correct the sources or choose another package.
+Use `--server` for the server family. The flags `--open` and `--proprietary` match package names with and without the `-open` suffix, respectively. A transitional package such as `nvidia-driver-620` can still install `nvidia-driver-620-open`. With `--open` alone, interactive setup prompts for a branch and defaults to LTS.
 
-**Unattended runs.** Pass `--yes` when running without a terminal. This authorizes the installer to stop GPU services and terminate processes using the GPUs.
+**Explicit selection.** Use `--package` to skip the release feed. Setup passes the requested name to `nvitop` when installation or upgrade is needed. For example, `nvidia-driver-615` can install `nvidia-driver-620`, which in turn installs `nvidia-driver-620-open`.
 
-**NVSwitch nodes.** The installer detects a switch through its driver binding or management port. It requests `nvidia-fabricmanager-<branch>` by name, lets APT resolve the version, and holds the installed package. It starts Fabric Manager and enables it at boot. If APT offers only the unversioned `nvidia-fabricmanager`, setup stops. Install the NVLink Subnet Manager (`nvlsm`) manually before setup if the node requires it.
+**APT refresh.** With either selection method, `nvitop` refreshes APT before installing the driver. The selected package can then redirect to a different branch, even outside the requested LTS or Production track. Setup reports the change and verifies that the installed branch is loaded.
+
+**Upgrades.** On a fresh server, `--upgrade` has no effect. A normal rerun keeps the installed version if the selected package resolves to the same driver. With `--upgrade`, setup uses `nvitop`’s `--upgrade-only` mode to keep the same driver and let APT choose the version, which may be older. To switch drivers, omit `--upgrade` when using `--lts-branch`, `--production-branch`, or `--package NAME`.
+
+**Unattended runs.** Pass `--yes` when running without a terminal. This authorizes stopping services and terminating processes using the GPUs.
+
+**NVSwitch nodes.** Use `--server` if the standard driver conflicts with Fabric Manager. For switches detected before Docker stops, setup simulates driver installs and upgrades together with Fabric Manager. It rejects extra removals required by Fabric Manager. If setup skips `nvitop` and Fabric Manager is missing, it simulates the standalone install with existing package holds in place.
+
+Setup also checks for switches that appear only after the driver loads. Before stopping Fabric Manager for a separate update, setup simulates that update with the current package holds in place.
+
+Setup installs and holds `nvidia-fabricmanager-<branch>` for the effective driver branch, then enables and starts the service. Install the NVLink Subnet Manager (`nvlsm`) separately if required. Drain GPU workloads before changing the driver or Fabric Manager. If both packages are current, Fabric Manager stays running.
 
 After setup, list the GPUs and their driver versions. On NVSwitch nodes, the service check should print `active`.
 
@@ -156,9 +171,11 @@ systemctl is-active nvidia-fabricmanager.service  # NVSwitch nodes only
 
 The installer sets up Docker Engine if needed. For `nvidia-container-toolkit`, it uses NVIDIA’s trusted stable APT index. If that index is missing, it writes the repository list to `/etc/apt/sources.list.d/nvidia-container-toolkit.list` with `signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg`. On hosts with a custom APT sources directory, enable the stable repository where APT reads it.
 
-On a new toolkit installation, setup registers the NVIDIA runtime in `/etc/docker/daemon.json`. If Docker was already running, setup checks registration through `/var/run/docker.sock`. Rerun setup if registration fails or is interrupted. Setup restores Docker’s previous service state.
+On a new toolkit installation, setup registers the NVIDIA runtime in `/etc/docker/daemon.json`. If Docker was already running, setup checks registration through `/var/run/docker.sock` after starting it again. If startup or verification fails or is interrupted, setup tries to restore the previous configuration. It skips rollback if it detects a change to the file contents. Avoid editing the file during setup. Rerun setup to retry registration.
 
-An already-running daemon may need a restart to recognize `--gpus all`. When workloads allow, restart it with `sudo systemctl restart docker`. Once Docker is active, list the GPUs from inside a container.
+Starting Docker can temporarily activate `containerd.service`. On exit, setup restores each Docker and containerd unit to its original active or inactive state. To restart `docker.socket`, setup may temporarily unmask `docker.service` without starting it. If systemd reports `start-limit-hit` during recovery, setup clears the failed state for that unit and retries once.
+
+Once Docker is active, list the GPUs from inside a container.
 
 ```bash
 sudo docker run --rm --runtime=nvidia --gpus all ubuntu:latest nvidia-smi -L
@@ -181,13 +198,13 @@ By default, `foreach-user-run` stops at the first failure. With `--keep-going`, 
 To compare dotfiles with the template interactively, run Vim from a terminal. Quit Vim to move to the next account.
 
 ```bash
-sudo bin/foreach-user-run 'vim -c "DirDiff ~/.dotfiles /etc/skel/.dotfiles"'
+sudo bin/foreach-user-run 'vim -c "DirDiff /etc/skel/.dotfiles ~/.dotfiles"'
 ```
 
 To print a unified diff of each account’s top-level dotfiles against the template, use `colordiff` with `--keep-going`. This lets the comparison continue when `colordiff` reports differences with a nonzero exit code.
 
 ```bash
-sudo bin/foreach-user-run --keep-going 'colordiff -uEB ~/.dotfiles /etc/skel/.dotfiles'
+sudo bin/foreach-user-run --keep-going 'colordiff -uEB /etc/skel/.dotfiles ~/.dotfiles'
 ```
 
 ### `warn-user`

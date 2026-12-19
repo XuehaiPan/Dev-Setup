@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
 # Provision an Ubuntu GPU server with NVIDIA drivers, Fabric Manager, and the Docker runtime.
 
@@ -18,35 +18,26 @@ DOCKER_SOCKET="/var/run/docker.sock"
 DOCKER_RUNTIME_PENDING="/var/lib/setup-nvidia-toolkits/docker-runtime-pending"
 
 # Command-line options and driver selection.
+DRIVER_PACKAGE_PATTERN='^nvidia-driver-[1-9][0-9]*(-server)?(-open)?$'
+FABRIC_INSTALL=(install --yes --no-remove --allow-change-held-packages --)
 SELECTOR=""
 PACKAGE=""
 FAMILY=""
 FLAVOR=""
 UPGRADE=""
 YES=""
+INSTALLED_PACKAGE=""
 INSTALLED_DRIVER=""
-INSTALLED_FAMILY=""
-INSTALLED_FLAVOR=""
-CANDIDATES=()
-declare -gA TRACK=() VERSIONS=()
-
-# Fabric Manager package and service state.
-FABRIC_PACKAGE=""
-FABRIC_RUNTIME_INSTALLED=""
-FABRIC_ERROR=""
-SUSPEND_FABRIC=""
-OBSOLETE_FABRIC_PACKAGES=()
-UNHELD_FABRIC_PACKAGES=()
-TEMP_HELD_DRIVER=""
-FABRIC_BEFORE=""
-FABRIC_TEMP_MASK=""
-FABRIC_RESTORE=""
 
 # State used by the exit trap.
 STAGE=""
+FABRIC_STOPPED=""
+RESTORE_FABRIC_HOLD=""
 DOCKER_TEMP=""
+DOCKER_ROLLBACK=""
 CLEANUP_FAILED="0"
-DOCKER_UNITS=(docker.service docker.socket containerd.service)
+# Cleanup restores units individually, so recover the daemon's dependencies first.
+DOCKER_UNITS=(containerd.service docker.socket docker.service)
 declare -gA DOCKER_WAS_ACTIVE=() DOCKER_FILE_STATE=()
 
 function abort() {
@@ -143,38 +134,43 @@ function cleanup_cmd() {
     fi
 }
 
+function unit_file_state() {
+    /bin/systemctl show --property=UnitFileState --value -- "$1"
+}
+
+function unit_activity() {
+    local status=0
+    /bin/systemctl is-active --quiet -- "$1" || status="$?"
+    case "${status}" in
+        0) echo active ;;
+        3 | 4) echo inactive ;; # stopped or absent on a fresh host
+        *)
+            echo "Failed to check \`systemctl is-active $1\` (exit ${status})." >&2
+            return "${status}"
+            ;;
+    esac
+}
+
 function cleanup() {
-    local status="$?" unit file_state package toolkit_state
+    local status="$?" unit file_state activity toolkit_state
+    trap '' HUP INT TERM # finish restoring services even if interrupted
     cleanup_cmd "cd -- /"
     # shellcheck disable=SC2310 # Keep the marker if the package state cannot be read.
     if [[ "${status}" -ne 0 && -f "${DOCKER_RUNTIME_PENDING}" ]] &&
-        toolkit_state="$(container_toolkit_state)" &&
+        toolkit_state="$(package_state nvidia-container-toolkit)" &&
         [[ "${toolkit_state}" == "not-installed" || "${toolkit_state}" == "config-files" ]]; then
         # APT never installed the toolkit. A later independent installation owns its configuration.
         cleanup_cmd "/usr/bin/unlink -- ${DOCKER_RUNTIME_PENDING@Q}"
     fi
-    for package in "${UNHELD_FABRIC_PACKAGES[@]}"; do
-        # A failed batch purge may already have removed some of its packages.
-        if /usr/bin/dpkg-query -s -- "${package}" >/dev/null 2>&1; then
-            cleanup_cmd "printf '%s hold\n' ${package@Q} | /usr/bin/dpkg --set-selections"
-        fi
-    done
-    if [[ -n "${TEMP_HELD_DRIVER}" ]]; then
-        cleanup_cmd "/usr/bin/apt-mark unhold -- ${TEMP_HELD_DRIVER@Q}"
+    if [[ -n "${RESTORE_FABRIC_HOLD}" ]]; then
+        cleanup_cmd "/usr/bin/apt-mark hold -- ${RESTORE_FABRIC_HOLD@Q}"
     fi
-    if [[ -n "${FABRIC_TEMP_MASK}" ]]; then
-        cleanup_cmd "/usr/bin/systemctl unmask --runtime -- nvidia-fabricmanager.service"
+    if [[ -n "${FABRIC_STOPPED}" ]]; then
+        cleanup_cmd "/bin/systemctl start -- nvidia-fabricmanager.service"
     fi
-    if [[ -n "${FABRIC_RESTORE}" ]] &&
-        ! /usr/bin/systemctl is-active --quiet -- nvidia-fabricmanager.service; then
-        local current
-        # shellcheck disable=SC2310 # The fingerprint probe returns the failing command status.
-        if current="$(fabric_signature)" && [[ "${current}" == "${FABRIC_BEFORE}" ]]; then
-            cleanup_cmd "/usr/bin/systemctl start -- nvidia-fabricmanager.service"
-        else
-            echo "The driver or fabric packages changed. Check their versions before restarting Fabric Manager." >&2
-            CLEANUP_FAILED="1"
-        fi
+    # shellcheck disable=SC2310 # Continue restoring the services even if rollback fails.
+    if [[ -n "${DOCKER_ROLLBACK}" ]] && ! restore_docker_config "${DOCKER_ROLLBACK}"; then
+        CLEANUP_FAILED="1"
     fi
     if [[ -n "${DOCKER_TEMP}" && -e "${DOCKER_TEMP}" ]]; then
         cleanup_cmd "/usr/bin/unlink -- ${DOCKER_TEMP@Q}"
@@ -182,41 +178,56 @@ function cleanup() {
     if [[ -n "${STAGE}" ]]; then
         cleanup_cmd "/usr/bin/find ${STAGE@Q} -depth -delete"
     fi
+    # Restore running units before reapplying masks. `docker.socket` needs a loadable `docker.service`.
     for unit in "${DOCKER_UNITS[@]}"; do
-        if ! file_state="$(
-            /usr/bin/systemctl show --property=UnitFileState --value -- "${unit}"
-        )"; then
+        if [[ -z "${DOCKER_WAS_ACTIVE["${unit}"]:-}" ]]; then continue; fi
+        # On a probe error, still try to start units that were running on entry.
+        # shellcheck disable=SC2310 # Continue restoring the other units on error.
+        if ! activity="$(unit_activity "${unit}")"; then
             CLEANUP_FAILED="1"
-            continue
         fi
-        if [[ -n "${file_state}" ]]; then
-            if /usr/bin/systemctl is-active --quiet -- "${unit}"; then
-                if [[ -z "${DOCKER_WAS_ACTIVE["${unit}"]}" ]]; then
-                    cleanup_cmd "/usr/bin/systemctl stop -- ${unit@Q}"
-                fi
-            elif [[ -n "${DOCKER_WAS_ACTIVE["${unit}"]}" ]]; then
-                cleanup_cmd "/usr/bin/systemctl start -- ${unit@Q}"
+        if [[ "${activity}" != active ]]; then
+            # shellcheck disable=SC2310 # Each recovery step propagates failure.
+            if ! restore_docker_unit "${unit}"; then CLEANUP_FAILED="1"; fi
+        fi
+    done
+    # Starting Docker can pull in a previously inactive `containerd.service`.
+    for unit in "${DOCKER_UNITS[@]}"; do
+        if [[ -z "${DOCKER_WAS_ACTIVE["${unit}"]:-}" ]]; then
+            # shellcheck disable=SC2310 # Still try to stop the unit if the probe fails.
+            if ! activity="$(unit_activity "${unit}")"; then
+                CLEANUP_FAILED="1"
             fi
+            if [[ "${activity}" != inactive ]]; then
+                cleanup_cmd "/bin/systemctl stop -- ${unit@Q}"
+            fi
+        fi
+        # shellcheck disable=SC2310 # The probe returns the status of `systemctl`.
+        if ! file_state="$(unit_file_state "${unit}")"; then
+            echo "Could not read \`UnitFileState\` for \`${unit}\` during cleanup." >&2
+            CLEANUP_FAILED="1"
+            file_state="unknown" # still restore the original mask
         fi
         if [[ "${file_state}" == "${DOCKER_FILE_STATE["${unit}"]}" ]]; then
             continue
         fi
         case "${DOCKER_FILE_STATE["${unit}"]}" in
-            masked) cleanup_cmd "/usr/bin/systemctl mask -- ${unit@Q}" ;;
-            masked-runtime) cleanup_cmd "/usr/bin/systemctl mask --runtime -- ${unit@Q}" ;;
+            masked) cleanup_cmd "/bin/systemctl mask -- ${unit@Q}" ;;
+            masked-runtime) cleanup_cmd "/bin/systemctl mask --runtime -- ${unit@Q}" ;;
             "" | disabled | enabled | enabled-runtime)
                 # Package installation can enable units even when setup only requests a start.
                 case "${file_state}" in
-                    enabled) cleanup_cmd "/usr/bin/systemctl disable -- ${unit@Q}" ;;
+                    unknown) continue ;; # leave enablement alone if the query failed
+                    enabled) cleanup_cmd "/bin/systemctl disable -- ${unit@Q}" ;;
                     enabled-runtime)
-                        cleanup_cmd "/usr/bin/systemctl disable --runtime -- ${unit@Q}"
+                        cleanup_cmd "/bin/systemctl disable --runtime -- ${unit@Q}"
                         ;;
                     *) ;;
                 esac
                 case "${DOCKER_FILE_STATE["${unit}"]}" in
-                    enabled) cleanup_cmd "/usr/bin/systemctl enable -- ${unit@Q}" ;;
+                    enabled) cleanup_cmd "/bin/systemctl enable -- ${unit@Q}" ;;
                     enabled-runtime)
-                        cleanup_cmd "/usr/bin/systemctl enable --runtime -- ${unit@Q}"
+                        cleanup_cmd "/bin/systemctl enable --runtime -- ${unit@Q}"
                         ;;
                     *) ;;
                 esac
@@ -235,32 +246,41 @@ function usage() {
 Usage: sudo bin/setup-nvidia-toolkits [--lts-branch | --production-branch | --package NAME]
                                       [--server] [--open | --proprietary] [--upgrade] [--yes]
 
-Install or upgrade the host NVIDIA driver on Ubuntu. On NVSwitch systems, also
-install and enable Fabric Manager. Docker is configured for GPU workloads.
+Install or upgrade the host NVIDIA driver on Ubuntu. On NVSwitch systems, also install and enable
+Fabric Manager. Docker is configured for GPU workloads. Every run stops and starts active Docker and
+containerd units. Drain container workloads first. If the driver and Fabric Manager are both
+current, Fabric Manager stays running. Use `--server` if Fabric Manager requires a server driver.
 
-Use the newest matching APT package in an LTS (default) or Production branch.
-The window starts on the first release in NVIDIA's feed and lasts three years
-for LTS or one year for Production. Use `--package` to select any available
-driver package directly, e.g. `nvidia-driver-580-server-open`.
-With `--upgrade` and no selector, use the exact installed driver package.
-An already installed target keeps its version unless `--upgrade` is supplied.
-Omit `--upgrade` to switch family or kernel flavor within that branch.
-On a fresh node, `--upgrade` is ignored and normal driver selection applies.
-An interactive run prompts for unspecified choices. Without a terminal, pass
-`--yes`. This also authorizes the driver installer to terminate GPU processes.
+Use the newest matching APT package in an LTS (default) or Production branch. The window starts on
+the first release in NVIDIA's feed and lasts three years for LTS or one year for Production. Use
+`--package` to select any available driver package directly, e.g. `nvidia-driver-580-server-open`.
+The flags `--open` and `--proprietary` match package names. A transitional package such as
+`nvidia-driver-620` can install `nvidia-driver-620-open`.
+
+On a fresh server, `--upgrade` has no effect. Rerunning setup with the default LTS selection can
+switch branches and purge the previous driver packages. If the selected package resolves to the
+installed driver, setup keeps its version by default. `--upgrade` updates the driver and Fabric
+Manager without switching drivers. APT may select an older version. To switch drivers, omit
+`--upgrade` when using `--lts-branch`, `--production-branch`, or `--package NAME`.
+
+An interactive run prompts for unspecified choices. Without a terminal, pass `--yes`. This also
+authorizes the driver installer to terminate GPU processes.
 USAGE
 }
 
+function matches_variant() {
+    [[ "${FAMILY:-$1}" == "$1" && "${FLAVOR:-$2}" == "$2" ]]
+}
+
 function validate_package() {
-    if [[ ! "${PACKAGE}" =~ ^nvidia-driver-[1-9][0-9]*(-server)?(-open)?$ ]]; then
+    local variants family flavor
+    if [[ ! "$1" =~ ${DRIVER_PACKAGE_PATTERN} ]]; then
         abort "Expected an NVIDIA driver package name."
     fi
-    if [[ "${FAMILY}" == "server" && "${PACKAGE}" != *-server* ]] ||
-        [[ "${FLAVOR}" == "open" && "${PACKAGE}" != *-open ]] ||
-        [[ "${FLAVOR}" == "proprietary" && "${PACKAGE}" == *-open ]]; then
-        if [[ -n "${UPGRADE}" && "${PACKAGE}" == "${INSTALLED_DRIVER}" ]]; then
-            abort "Omit \`--upgrade\` to change the family or kernel flavor of \`${PACKAGE}\`."
-        fi
+    variants="$(driver_variants "$1")"
+    read -r family flavor <<<"${variants}"
+    # shellcheck disable=SC2310 # This predicate only compares the requested variants.
+    if ! matches_variant "${family}" "${flavor}"; then
         abort "Driver package conflicts with the selected family or flavor."
     fi
 }
@@ -298,7 +318,7 @@ function parse_options() {
             --server) FAMILY="server" ;;
             --open | --proprietary)
                 if [[ -n "${FLAVOR}" && "${FLAVOR}" != "${1#--}" ]]; then
-                    abort "Choose one kernel flavor."
+                    abort "Choose one package flavor."
                 fi
                 FLAVOR="${1#--}"
                 ;;
@@ -313,7 +333,7 @@ function parse_options() {
         shift
     done
     if [[ -n "${PACKAGE}" ]]; then
-        validate_package
+        validate_package "${PACKAGE}"
     fi
 }
 
@@ -344,21 +364,33 @@ function supported_branches() {
     ' "$1"
 }
 
+function driver_major() {
+    local branch="${1#nvidia-driver-}"
+    printf "%s\n" "${branch%%-*}"
+}
+
+function driver_label() {
+    if [[ "$1" == "$2" ]]; then
+        printf "%s\n" "$1"
+    else
+        printf "%s installs %s\n" "$1" "$2"
+    fi
+}
+
 function driver_variants() {
-    local driver_family="standard" kernel_flavor="proprietary"
+    local driver_family="standard" package_flavor="proprietary"
     if [[ "$1" == *-server* ]]; then
         driver_family="server"
     fi
     if [[ "$1" == *-open ]]; then
-        kernel_flavor="open"
+        package_flavor="open"
     fi
-    printf -v "$2" "%s" "${driver_family}"
-    printf -v "$3" "%s" "${kernel_flavor}"
+    printf "%s %s\n" "${driver_family}" "${package_flavor}"
 }
 
 function prompt_choice() {
-    local result="$1" label="$2" default="$3" reply choice
-    shift 3
+    local label="$1" default="$2" reply choice
+    shift 2
     while true; do
         if ! read -r -p "${label} ($*) [${default:-cancel}]: " reply; then
             abort "Input ended during driver selection."
@@ -369,7 +401,7 @@ function prompt_choice() {
         fi
         for choice in "$@"; do
             if [[ "${reply}" == "${choice}" ]]; then
-                printf -v "${result}" "%s" "${reply}"
+                printf "%s\n" "${reply}"
                 return
             fi
         done
@@ -379,70 +411,120 @@ function prompt_choice() {
 
 # Choices are listed in preference order for a fresh installation.
 function choose_variant() {
-    local result="$1" label="$2" installed="$3" default
-    shift 3
+    local label="$1" installed="$2" default
+    shift 2
     default="${installed:-$1}"
     if [[ " $* " != *" ${default} "* ]]; then
         echo "The installed ${label,} (${installed}) is unavailable for this selection." >&2
         if [[ -n "${YES}" ]]; then
-            abort "Select a different driver package, family, or kernel flavor explicitly."
+            abort "Select a different driver package, family, or flavor explicitly."
         fi
         default=""
     fi
     if [[ -z "${YES}" && ("$#" -gt 1 || -z "${default}") ]]; then
-        prompt_choice "${result}" "${label}" "${default}" "$@"
+        prompt_choice "${label}" "${default}" "$@"
     else
-        printf -v "${result}" "%s" "${default}"
+        printf "%s\n" "${default}"
     fi
 }
 
-# List downloadable Ubuntu driver metapackages at their current APT candidate versions.
-# Some transitional packages retain an old branch name and depend on a newer driver.
-function ubuntu_driver_candidates() {
-    local names
-    local -a packages
-    names="$(/usr/bin/apt-cache pkgnames nvidia-driver- |
-        /usr/bin/awk '/^nvidia-driver-[1-9][0-9]*(-server)?(-open)?$/')"
-    if [[ -z "${names}" ]]; then
-        return 0
-    fi
-    mapfile -t packages <<<"${names}"
-    /usr/bin/apt-cache --no-all-versions show "${packages[@]}" |
-        /usr/bin/awk '
-            BEGIN { RS=""; FS="\n"; OFS="\t" }
-            {
-                pkg=version=""; downloadable=transitional=0
-                for (i=1; i<=NF; i++) {
-                    if ($i ~ /^Package: /) pkg=substr($i, 10)
-                    if ($i ~ /^Version: /) version=substr($i, 10)
-                    if ($i ~ /^Filename: /) downloadable=1
-                    if ($i ~ /^(Pre-)?Depends: .*nvidia-driver-[0-9]+/ ||
-                        $i ~ /^Description[^:]*:.*[Tt]ransitional/) transitional=1
+# Follow required `Depends` entries like `nvitop`. Ubuntu can install a whole chain of
+# aliases, e.g. `nvidia-driver-615` -> `nvidia-driver-620` -> `nvidia-driver-620-open`.
+function driver_targets() {
+    local arch
+    arch="$(/usr/bin/dpkg --print-architecture)" || return "$?"
+    /usr/bin/awk -v mode="$1" -v arch="${arch}" -v driver="${DRIVER_PACKAGE_PATTERN}" '
+        BEGIN { RS=""; FS="\n"; OFS="\t" }
+        {
+            gsub(/\n[[:blank:]]+/, " ")
+            pkg=depends=status=""
+            downloadable=0
+            for (i=1; i<=NF; i++) {
+                if ($i ~ /^Package: /) pkg=substr($i, 10)
+                if ($i ~ /^Architecture: / && $i != "Architecture: " arch &&
+                    $i != "Architecture: all") next
+                if ($i ~ /^Status: /) status=substr($i, 9)
+                if ($i ~ /^Filename: /) downloadable=1
+                if ($i ~ /^Depends:/) depends=substr($i, 9)
+            }
+            if (status ~ / (config-files|not-installed)$/) next
+            if (status && status !~ / ok installed$/) {
+                if (mode == "installed" && pkg ~ /nvidia/ && pkg ~ /-[0-9]+(-.+)?$/) {
+                    print "Incomplete NVIDIA package `" pkg "`. Run `dpkg --audit`." > "/dev/stderr"
+                    exit 1
                 }
-                split(pkg, parts, "-")
-                upstream=version; sub(/^[0-9]+:/, "", upstream)
-                if (downloadable && !transitional && index(upstream, parts[3] ".") == 1)
-                    print pkg, version
-            }' | /usr/bin/sort -Vu
+                next
+            }
+            if (pkg !~ driver) next
+            split(pkg, parts, "-")
+            branch[pkg]=parts[3]
+            available[pkg]=downloadable
+            count=split(depends, deps, ",")
+            for (i=1; i<=count; i++) {
+                dep=deps[i]
+                if (dep ~ /\|/) continue
+                sub(/^[[:blank:]]+/, "", dep)
+                sub(/[[:blank:]:(].*$/, "", dep)
+                if (dep !~ driver) continue
+                if (pkg in redirect && redirect[pkg] != dep) {
+                    print "Ambiguous NVIDIA driver dependencies for `" pkg "`." > "/dev/stderr"
+                    exit 1
+                }
+                redirect[pkg]=dep
+                dependency[dep]=1
+            }
+        }
+        END {
+            for (pkg in branch) {
+                target=pkg
+                while (target in redirect) {
+                    if (seen[target] == pkg) {
+                        print "Circular NVIDIA driver dependency at `" target "`." > "/dev/stderr"
+                        exit 1
+                    }
+                    seen[target]=pkg
+                    target=redirect[target]
+                }
+                if (mode == "installed") {
+                    if (!(target in branch) || (installed && installed != target)) {
+                        print "Inconsistent NVIDIA drivers. Check `dpkg --audit`." > "/dev/stderr"
+                        exit 1
+                    }
+                    installed=target
+                    if (!(pkg in dependency)) print pkg, target
+                } else if (target in branch && (mode == "package" ||
+                           (available[pkg] && branch[pkg] == branch[target]))) {
+                    print pkg, target, branch[target]
+                }
+            }
+        }' | /usr/bin/sort -V
 }
 
 function installed_driver() {
+    # Prefer the newest top-level package name when several aliases share a driver.
     # shellcheck disable=SC2016 # `dpkg-query` expands its own package fields.
-    /usr/bin/dpkg-query -W -f='${db:Status-Status} ${Package}\n' |
-        /usr/bin/awk '$1=="installed" && $2 ~ /^nvidia-driver-[0-9]+(-server)?(-open)?$/ {
-            if (++count > 1) {
-                print "Multiple Ubuntu NVIDIA driver metapackages are installed." > "/dev/stderr"
-                exit 1
-            }
-            print $2
-        }'
+    local fields='Package: ${Package}\nStatus: ${Status}\nDepends: ${Depends}\n\n'
+    /usr/bin/dpkg-query -W -f="${fields}" | driver_targets installed | /usr/bin/tail -1
+}
+
+# Like `nvitop`, keep the installed alias unless the requested family or flavor changes.
+function upgrade_package() {
+    local variants family flavor package
+    variants="$(driver_variants "${INSTALLED_PACKAGE}")"
+    read -r family flavor <<<"${variants}"
+    # shellcheck disable=SC2310 # This predicate only compares the requested variants.
+    if matches_variant "${family}" "${flavor}"; then
+        printf "%s\n" "${INSTALLED_PACKAGE}"
+        return
+    fi
+    package="nvidia-driver-$(driver_major "${INSTALLED_DRIVER}")"
+    if [[ "${FAMILY:-${family}}" == server ]]; then package+="-server"; fi
+    if [[ "${FLAVOR:-${flavor}}" == open ]]; then package+="-open"; fi
+    printf "%s\n" "${package}"
 }
 
 function load_candidates() {
-    local package version major category today
-    CANDIDATES=()
-    TRACK=()
-    VERSIONS=()
+    local today
     if [[ "${SELECTOR}" != "package" ]]; then
         # shellcheck disable=SC2310 # Report a feed failure before making a selection.
         if ! exec_cmd "/usr/bin/curl -fsSL -o ${STAGE@Q}/releases.json -- \
@@ -454,89 +536,100 @@ function load_candidates() {
         if ! supported_branches "${STAGE}/releases.json" "${today}" >"${STAGE}/branches"; then
             abort "Could not read NVIDIA's release feed. Retry or use \`--package\` to select a driver explicitly."
         fi
-        while IFS=$'\t' read -r major category; do
-            TRACK["${major}"]="${category}"
-        done <"${STAGE}/branches"
     fi
-    ubuntu_driver_candidates >"${STAGE}/candidates"
-    while IFS=$'\t' read -r package version; do
-        major="${package#nvidia-driver-}"
-        major="${major%%-*}"
-        VERSIONS["${package}"]="${version}"
-        if [[ "${SELECTOR}" == "package" || -n "${TRACK["${major}"]:-}" ]]; then
-            CANDIDATES+=("${package}")
-        fi
-    done <"${STAGE}/candidates"
-    INSTALLED_FAMILY=""
-    INSTALLED_FLAVOR=""
-    if [[ -n "${INSTALLED_DRIVER}" ]]; then
-        driver_variants "${INSTALLED_DRIVER}" INSTALLED_FAMILY INSTALLED_FLAVOR
+    # shellcheck disable=SC2310 # Report a failed query before reading any partial results.
+    if ! /usr/bin/apt-cache --no-all-versions show "${DRIVER_PACKAGE_PATTERN}" |
+        driver_targets "${SELECTOR}" >"${STAGE}/candidates"; then
+        abort "Failed to query \`${PACKAGE:-nvidia-driver-*}\` with \`apt-cache show\`." \
+            "Check your Ubuntu APT sources and run \`sudo apt-get update\`."
     fi
 }
 
+# Return the selected package name and the driver it installs.
 function choose_driver() {
-    local candidate major family flavor
-    local -A branches=()
-    local -a eligible=()
-    if [[ "${SELECTOR}" == "package" ]]; then
-        if [[ -z "${PACKAGE}" ]]; then
-            for candidate in "${CANDIDATES[@]}"; do
-                major="${candidate#nvidia-driver-}"
-                printf "  R%s  %s\n" "${major%%-*}" "${candidate}" >&2
-            done
-            if ! read -r -p "Driver package: " PACKAGE; then
+    local candidate target major category family flavor variants label
+    local -A tracks=() latest=() targets=()
+    if [[ "${SELECTOR}" != package ]]; then
+        while IFS=$'\t' read -r major category; do
+            tracks["${major}"]="${category}"
+        done <"${STAGE}/branches"
+    fi
+
+    while IFS=$'\t' read -r candidate target major; do
+        if [[ -n "${PACKAGE}" && "${candidate}" != "${PACKAGE}" ]]; then continue; fi
+        if [[ "${SELECTOR}" != package && "${tracks["${major}"]:-}" != "${SELECTOR}" ]]; then
+            continue
+        fi
+        variants="$(driver_variants "${candidate}")"
+        read -r family flavor <<<"${variants}"
+        # shellcheck disable=SC2310 # This predicate only compares the requested variants.
+        if ! matches_variant "${family}" "${flavor}"; then continue; fi
+        if [[ "${SELECTOR}" == package ]]; then
+            targets["${candidate}"]="${target}"
+            if [[ -z "${PACKAGE}" ]]; then
+                label="$(driver_label "${candidate}" "${target}")"
+                printf "  R%s  %s\n" "${major}" "${label}" >&2
+            fi
+        else
+            # Rows are sorted by version, so the last matching package is the newest.
+            latest["${family}/${flavor}"]="${candidate} ${target}"
+        fi
+    done <"${STAGE}/candidates"
+
+    if [[ "${SELECTOR}" == package ]]; then
+        local package="${PACKAGE}"
+        if [[ -z "${package}" ]]; then
+            if [[ "${#targets[@]}" -eq 0 ]]; then
+                abort "No driver package matches the selected family and flavor."
+            fi
+            if ! read -r -p "Driver package: " package; then
                 abort "Missing driver package."
             fi
+            validate_package "${package}"
         fi
-        validate_package
-        if [[ -z "${VERSIONS["${PACKAGE}"]:-}" ]]; then
-            abort "APT has no installable driver candidate for \`${PACKAGE}\`."
+        if [[ -z "${targets["${package}"]:-}" ]]; then
+            abort "APT has no installable driver candidate for \`${package}\`." \
+                "Check your Ubuntu APT sources or choose another package."
         fi
+        printf "%s %s\n" "${package}" "${targets["${package}"]}"
         return
     fi
-    for candidate in "${CANDIDATES[@]}"; do
-        major="${candidate#nvidia-driver-}"
-        major="${major%%-*}"
-        if [[ "${TRACK["${major}"]:-}" != "${SELECTOR}" ]]; then
-            continue
-        fi
-        driver_variants "${candidate}" family flavor
-        if [[ (-n "${FAMILY}" && "${family}" != "${FAMILY}") ||
-            (-n "${FLAVOR}" && "${flavor}" != "${FLAVOR}") ]]; then
-            continue
-        fi
-        if [[ "${major}" -gt "${branches["${family}/${flavor}"]:-0}" ]]; then
-            branches["${family}/${flavor}"]="${major}"
-        fi
-    done
-    if [[ "${#branches[@]}" -eq 0 ]]; then
-        abort "APT has no ${SELECTOR} driver in its branch window matching the requested family and kernel flavor. Use \`--package\` to select a driver explicitly."
+
+    if [[ "${#latest[@]}" -eq 0 ]]; then
+        abort "No ${SELECTOR} driver in the branch window matches this package family and flavor." \
+            "Use \`--package\` to select a driver explicitly."
     fi
-    if [[ -z "${FAMILY}" ]]; then
+
+    local installed_family="" installed_flavor=""
+    local selected_family="${FAMILY}" selected_flavor="${FLAVOR}"
+    local -a eligible=()
+    if [[ -n "${INSTALLED_PACKAGE}" ]]; then
+        variants="$(driver_variants "${INSTALLED_PACKAGE}")"
+        read -r installed_family installed_flavor <<<"${variants}"
+    fi
+    if [[ -z "${selected_family}" ]]; then
         for family in standard server; do
-            if [[ -n "${branches["${family}/proprietary"]:-}" ||
-                -n "${branches["${family}/open"]:-}" ]]; then
+            if [[ -n "${latest["${family}/proprietary"]:-}" ||
+                -n "${latest["${family}/open"]:-}" ]]; then
                 eligible+=("${family}")
             fi
         done
-        choose_variant FAMILY "Driver family" "${INSTALLED_FAMILY}" "${eligible[@]}"
+        # shellcheck disable=SC2310 # Propagate a cancelled prompt to the caller.
+        selected_family="$(choose_variant "Driver family" "${installed_family}" "${eligible[@]}")" ||
+            return "$?"
     fi
-    if [[ -z "${FLAVOR}" ]]; then
+    if [[ -z "${selected_flavor}" ]]; then
         eligible=()
         for flavor in proprietary open; do
-            if [[ -n "${branches["${FAMILY}/${flavor}"]:-}" ]]; then
+            if [[ -n "${latest["${selected_family}/${flavor}"]:-}" ]]; then
                 eligible+=("${flavor}")
             fi
         done
-        choose_variant FLAVOR "Kernel flavor" "${INSTALLED_FLAVOR}" "${eligible[@]}"
+        # shellcheck disable=SC2310 # Propagate a cancelled prompt to the caller.
+        selected_flavor="$(choose_variant "Package flavor" "${installed_flavor}" "${eligible[@]}")" ||
+            return "$?"
     fi
-    PACKAGE="nvidia-driver-${branches["${FAMILY}/${FLAVOR}"]}"
-    if [[ "${FAMILY}" == "server" ]]; then
-        PACKAGE+="-server"
-    fi
-    if [[ "${FLAVOR}" == "open" ]]; then
-        PACKAGE+="-open"
-    fi
+    printf "%s\n" "${latest["${selected_family}/${selected_flavor}"]}"
 }
 
 function has_nvswitch() {
@@ -557,207 +650,180 @@ function has_nvswitch() {
     [[ "${sys}" == "/sys" && -c "/dev/nvidia-nvswitch0" ]]
 }
 
-function fabric_package_states() {
-    # shellcheck disable=SC2016 # `dpkg-query` expands its own package fields.
-    /usr/bin/dpkg-query -W -f='${db:Status-Status} ${Package} ${binary:Package}\n' |
-        /usr/bin/awk '$1 != "not-installed" &&
-            $2 ~ /^nvidia-fabricmanager-([0-9]+(-dev)?|dev-[0-9]+)$/ {print $1, $3}'
+# A provider or a transitional package for another branch is not the requested runtime.
+function fabric_candidate_version() {
+    /usr/bin/apt-cache --no-all-versions show "$1" |
+        /usr/bin/awk 'BEGIN { RS="" } { gsub(/\n[[:blank:]]+/, " "); print }' |
+        /usr/bin/awk -v name="$1" '
+            /^Package:/ { selected=($2 == name) }
+            selected && /^Version:/ { version=$2 }
+            selected && /^(Pre-)?Depends:/ && /[:,][[:blank:]]*nvidia-fabricmanager-[0-9]+/ {
+                redirect=1
+            }
+            END {
+                if (redirect) {
+                    print "`" name "` redirects to a different Fabric Manager branch." > "/dev/stderr"
+                    exit 1
+                }
+                if (!version) {
+                    print "APT has no candidate for the numbered Fabric Manager package `" name "`." \
+                        > "/dev/stderr"
+                    exit 1
+                }
+                print version
+            }'
 }
 
-function set_fabric_packages() {
-    local use_fabric_manager="$1" branch="${2#nvidia-driver-}" manager inventory status package
-    branch="${branch%%-*}"
-    manager="nvidia-fabricmanager-${branch}"
-    FABRIC_PACKAGE=""
-    FABRIC_RUNTIME_INSTALLED=""
-    OBSOLETE_FABRIC_PACKAGES=()
-    if [[ -n "${use_fabric_manager}" ]]; then
-        FABRIC_PACKAGE="${manager}"
-    fi
-    # shellcheck disable=SC2310 # The inventory pipeline returns `dpkg-query` or `awk` failures.
-    if ! inventory="$(fabric_package_states)"; then
-        abort "Could not read Fabric Manager package states."
-    fi
-    while IFS=" " read -r status package; do
-        case "${package%%:*}" in
-            "${manager}")
-                if [[ "${status}" == "installed" ]]; then
-                    FABRIC_RUNTIME_INSTALLED="true"
-                fi
-                ;;
-            "" | "${manager}-dev" | "nvidia-fabricmanager-dev-${branch}") ;;
-            *) OBSOLETE_FABRIC_PACKAGES+=("${package}") ;;
-        esac
-    done <<<"${inventory}"
-}
-
-function needs_fabric_install() {
-    [[ -n "${FABRIC_PACKAGE}" ]] &&
-        [[ -z "${FABRIC_RUNTIME_INSTALLED}" || -n "${UPGRADE}" || "$1" != "${INSTALLED_DRIVER}" ]]
-}
-
-# APT may resolve a virtual name to a provider. Check for the numbered package itself.
-function fabric_package_available() {
-    /usr/bin/apt-cache --no-all-versions show "${FABRIC_PACKAGE}" |
-        /bin/grep -Fx -- "Package: ${FABRIC_PACKAGE}" >/dev/null
-}
-
-function resolve_fabric() {
-    local use_fabric_manager="$1" driver="$2" plan="" purge_plan=""
-    local -a packages=() preview=(--simulate)
-    FABRIC_ERROR=""
-    SUSPEND_FABRIC=""
-    set_fabric_packages "${use_fabric_manager}" "${driver}"
-    if [[ "${driver}" != "${INSTALLED_DRIVER}" || -n "${UPGRADE}" ]]; then
-        # nvitop releases driver holds when it performs the requested driver installation.
-        preview+=(--ignore-hold)
-        packages+=("${driver}")
-    fi
-    # shellcheck disable=SC2310 # This predicate only tests the current selection and package state.
-    if needs_fabric_install "${driver}"; then
-        # shellcheck disable=SC2310 # A missing concrete candidate is a preflight failure.
-        if ! fabric_package_available; then
-            FABRIC_ERROR="APT has no candidate for the numbered Fabric Manager package \`${FABRIC_PACKAGE}\`."
-            return 1
-        fi
-        packages+=("${FABRIC_PACKAGE}")
-    fi
-    if [[ "${#OBSOLETE_FABRIC_PACKAGES[@]}" -gt 0 ]]; then
-        if ! purge_plan="$(
-            /usr/bin/apt-get "${preview[@]}" purge "${OBSOLETE_FABRIC_PACKAGES[@]}" 2>&1
-        )"; then
-            FABRIC_ERROR="APT could not purge ${OBSOLETE_FABRIC_PACKAGES[*]}:"$'\n'"${purge_plan}"
-            return 1
-        fi
-        # The simulation still sees holds on obsolete packages that the real purge removes first.
-        preview=(--simulate --ignore-hold)
-    fi
-    if [[ "${#packages[@]}" -gt 0 ]] &&
-        ! plan="$(/usr/bin/apt-get "${preview[@]}" install "${packages[@]}" 2>&1)"; then
-        FABRIC_ERROR="APT could not resolve the package changes for ${driver}:"$'\n'"${plan}"
-        return 1
-    fi
-    if [[ "${driver}" == "${INSTALLED_DRIVER}" && -z "${UPGRADE}" ]] &&
-        /bin/grep -Eq '^(Inst|Remv|Purg) '"${driver}"'([ :]|$)' <<<"${purge_plan}"$'\n'"${plan}"; then
-        FABRIC_ERROR="Fabric Manager would change the installed \`${driver}\`. "
-        FABRIC_ERROR+="Choose a compatible package or use \`--upgrade\` to request a driver update."
-        return 1
-    fi
-    # Removing only old development packages leaves the running Fabric Manager in place.
-    if [[ -n "${use_fabric_manager}" ]] && /usr/bin/awk '
-        /^(Remv|Purg) / && $2 ~ /^nvidia-fabricmanager-(dev-[0-9]+|[0-9]+-dev)(:[^:]+)?$/ { next }
-        /^(Inst|Remv|Purg) / { suspend = 1 }
-        END { exit !suspend }
-    ' <<<"${purge_plan}"$'\n'"${plan}"; then
-        SUSPEND_FABRIC="true"
+# APT writes dependency conflicts to stdout. Show the full plan on failure.
+function simulate_apt() {
+    local plan status
+    if plan="$(/usr/bin/apt-get --simulate "$@")"; then
+        printf "%s\n" "${plan}"
+    else
+        status="$?"
+        printf "%s\n" "${plan}" >&2
+        return "${status}"
     fi
 }
 
-function change_fabric_packages() {
-    local action="$1" held
-    local -a packages_to_unhold
-    shift
-    held="$(/usr/bin/apt-mark showhold -- "$@")"
-    if [[ -n "${held}" ]]; then
-        mapfile -t packages_to_unhold <<<"${held}"
-        UNHELD_FABRIC_PACKAGES+=("${packages_to_unhold[@]}")
-        if [[ "${action}" == "purge" ]]; then
-            # `dpkg` can change the selection even if only configuration files remain and APT has no
-            # candidate.
-            exec_cmd "printf '%s purge\n' ${packages_to_unhold[*]@Q} | \
-                /usr/bin/dpkg --set-selections"
-        else
-            exec_cmd "/usr/bin/apt-mark unhold -- ${packages_to_unhold[*]@Q}"
+function apt_removals() {
+    simulate_apt --solver=internal --ignore-hold install "$@" |
+        /usr/bin/awk '$1 == "Remv" || $1 == "Purg" { print $2 }'
+}
+
+# An interrupted `nvitop` run may have configured the driver without applying its holds.
+function check_fabric_install() {
+    local manager="$1" plan
+    # shellcheck disable=SC2310 # The simulation returns APT's exit status.
+    if ! plan="$(simulate_apt "${FABRIC_INSTALL[@]}" "${manager}")"; then
+        abort "APT cannot install \`${manager}\` with the current driver." \
+            "Check whether you need \`--upgrade\` or a \`--server\` driver."
+    fi
+    if /bin/grep -Eq '^Inst nvidia-driver-[0-9]' <<<"${plan}"; then
+        abort "Installing \`${manager}\` would change the NVIDIA driver." \
+            "Use \`--upgrade\` to request a driver update."
+    fi
+}
+
+function check_missing_fabric_manager() {
+    local manager="$1" status
+    status="$(package_state "${manager}")"
+    if [[ "${status}" == installed ]]; then return; fi
+
+    fabric_candidate_version "${manager}" >/dev/null
+    check_fabric_install "${manager}"
+}
+
+# `nvitop` can retire old drivers and aliases. Adding Fabric Manager must not
+# require any further removals because it is installed separately with `--no-remove`.
+function check_fabric_plan() {
+    local driver="$1" manager="$2" removals allowed="" package old_branch old_manager
+    if [[ -n "${UPGRADE}" ]]; then
+        driver="${INSTALLED_DRIVER}" # an uninstalled alias is not part of an upgrade
+    fi
+    fabric_candidate_version "${manager}" >/dev/null
+    # shellcheck disable=SC2310 # The pipeline propagates APT failures.
+    if ! removals="$(apt_removals "${driver}" "${manager}")"; then
+        abort "APT cannot install \`${driver}\` together with \`${manager}\`." \
+            "Choose a compatible driver package, for example with \`--server\`."
+    fi
+    if [[ -z "${removals}" ]]; then return; fi
+    if [[ -n "${INSTALLED_DRIVER}" ]]; then
+        allowed="$(apt_removals "${driver}")"
+        old_branch="$(driver_major "${INSTALLED_DRIVER}")"
+        old_manager="nvidia-fabricmanager-${old_branch}"
+        if [[ "${manager}" != "${old_manager}" ]]; then
+            # `nvitop` explicitly purges the previous branch's manager.
+            allowed+=$'\n'"${old_manager}"
         fi
     fi
-    exec_cmd "/usr/bin/apt-get ${action@Q} --yes -- ${*@Q}"
+    while read -r package; do
+        if ! /bin/grep -Fxq -- "${package}" <<<"${allowed}"; then
+            abort "Installing \`${manager}\` would also remove \`${package}\`."
+        fi
+        # On an upgrade, only driver aliases can belong to a different branch.
+        if [[ -n "${UPGRADE}" && ! "${package}" =~ ${DRIVER_PACKAGE_PATTERN} &&
+            ! "${package}" =~ -${old_branch}(-.+)?(:.+)?$ ]]; then
+            abort "Upgrading \`${driver}\` would remove unrelated package \`${package}\`."
+        fi
+    done <<<"${removals}"
 }
 
-function install_fabric_packages() {
-    local inventory package held_driver
-    # nvitop may already have purged the previous branch during driver installation.
-    set_fabric_packages "$@"
-    # The driver installer can refresh APT after the preflight.
-    # shellcheck disable=SC2310 # This predicate only tests the selection and installed packages.
-    if needs_fabric_install "$2"; then
-        # shellcheck disable=SC2310 # Report a missing concrete candidate before changing any holds.
-        if ! fabric_package_available; then
-            abort "APT has no candidate for the numbered Fabric Manager package \`${FABRIC_PACKAGE}\`."
+function install_fabric_manager() {
+    local manager="$1" status candidate installed activity
+    status="$(package_state "${manager}")"
+    if [[ "${status}" == installed && -z "${UPGRADE}" ]]; then return; fi
+
+    candidate="$(fabric_candidate_version "${manager}")"
+    if [[ "${status}" == installed ]]; then
+        # shellcheck disable=SC2016 # `dpkg-query` expands its own package fields.
+        installed="$(/usr/bin/dpkg-query -W -f='${Version}' -- "${manager}")"
+        if /usr/bin/dpkg --compare-versions "${installed}" eq "${candidate}"; then
+            return
+        elif [[ "$?" -ne 1 ]]; then
+            abort "Failed to compare versions of \`${manager}\` with \`dpkg\`."
         fi
-    elif [[ "${#OBSOLETE_FABRIC_PACKAGES[@]}" -eq 0 ]]; then
-        return 0
     fi
-    # Protect the installed driver during fabric changes and preserve the hold state nvitop left.
-    held_driver="$(/usr/bin/apt-mark showhold -- "$2")"
-    if [[ -z "${held_driver}" ]]; then
-        TEMP_HELD_DRIVER="$2"
-        exec_cmd "/usr/bin/apt-mark hold -- ${TEMP_HELD_DRIVER@Q}"
+
+    # The switch may only have appeared after the driver loaded.
+    check_fabric_install "${manager}"
+    activity="$(unit_activity nvidia-fabricmanager.service)"
+    if [[ "${activity}" == active ]]; then
+        confirm_stop nvidia-fabricmanager.service
+        FABRIC_STOPPED=true
+        exec_cmd "/bin/systemctl stop -- nvidia-fabricmanager.service"
     fi
-    if [[ "${#OBSOLETE_FABRIC_PACKAGES[@]}" -gt 0 ]]; then
-        change_fabric_packages purge "${OBSOLETE_FABRIC_PACKAGES[@]}"
-        # APT can finish an interrupted removal but leave the package's configuration files.
-        inventory="$(fabric_package_states)"
-        for package in "${OBSOLETE_FABRIC_PACKAGES[@]}"; do
-            if /bin/grep -Fxq -- "config-files ${package}" <<<"${inventory}"; then
-                change_fabric_packages purge "${package}"
-            fi
+    # APT can clear the hold before a post-install hook fails.
+    if [[ "${status}" == installed ]]; then
+        RESTORE_FABRIC_HOLD="$(/usr/bin/apt-mark showhold -- "${manager}")"
+    fi
+    exec_cmd "/usr/bin/apt-get ${FABRIC_INSTALL[*]@Q} ${manager@Q}"
+}
+
+function setup_fabric_manager() {
+    local manager="$1" state
+    install_fabric_manager "${manager}"
+    exec_cmd "/usr/bin/apt-mark hold -- ${manager@Q}"
+    RESTORE_FABRIC_HOLD=""
+    state="$(unit_file_state nvidia-fabricmanager.service)"
+    unmask_service nvidia-fabricmanager.service "${state}"
+    # shellcheck disable=SC2310 # Point to the service log on startup failure.
+    if ! exec_cmd "/bin/systemctl enable --now nvidia-fabricmanager.service" ||
+        ! exec_cmd "/bin/systemctl is-active --quiet -- nvidia-fabricmanager.service"; then
+        abort "Fabric Manager failed to start. Check \`journalctl -u nvidia-fabricmanager.service\`."
+    fi
+    FABRIC_STOPPED=""
+}
+
+function unmask_service() {
+    case "$2" in
+        masked) exec_cmd "/bin/systemctl unmask -- ${1@Q}" ;;
+        masked-runtime) exec_cmd "/bin/systemctl unmask --runtime -- ${1@Q}" ;;
+        *) ;;
+    esac
+}
+
+function confirm_stop() {
+    local answer
+    if [[ -z "${YES}" ]]; then
+        printf "Setup will stop %s. This can interrupt running workloads.\n" "$*" >&2
+        if ! read -r -p "Continue? [y/N] " answer ||
+            [[ "${answer,,}" != y && "${answer,,}" != yes ]]; then
+            abort "Installation cancelled."
+        fi
+    fi
+}
+
+function stop_docker() {
+    local unit
+    local -a units=("${!DOCKER_WAS_ACTIVE[@]}")
+    if [[ "${#units[@]}" -gt 0 ]]; then
+        confirm_stop "${units[@]}"
+        # An active masked unit needs to start again before cleanup restores its mask.
+        for unit in "${units[@]}"; do
+            unmask_service "${unit}" "${DOCKER_FILE_STATE["${unit}"]}"
         done
-    fi
-    # shellcheck disable=SC2310 # The same predicate governs preflight and installation.
-    if needs_fabric_install "$2"; then
-        change_fabric_packages install "${FABRIC_PACKAGE}"
-    fi
-    if [[ -n "${TEMP_HELD_DRIVER}" ]]; then
-        exec_cmd "/usr/bin/apt-mark unhold -- ${TEMP_HELD_DRIVER@Q}"
-        TEMP_HELD_DRIVER=""
-    fi
-}
-
-# shellcheck disable=SC2310 # Resolver failures have package-specific diagnostics.
-function select_fabric_stack() {
-    if ! resolve_fabric "$1" "${PACKAGE}"; then
-        abort "Cannot install ${PACKAGE} (${VERSIONS["${PACKAGE}"]}): ${FABRIC_ERROR}"
-    fi
-}
-
-# Record the loaded driver and top-level packages before stopping an active Fabric Manager.
-function fabric_signature() {
-    if ! /usr/bin/nvidia-smi --query-gpu=driver_version --format=csv,noheader |
-        /usr/bin/sort -u; then
-        return 1
-    fi
-    # shellcheck disable=SC2016 # `dpkg-query` expands the package fields.
-    /usr/bin/dpkg-query -W -f='${db:Status-Status} ${Package} ${Version}\n' |
-        /usr/bin/awk '$1 == "installed" &&
-            $2 ~ /^nvidia-(driver-[0-9]+(-server)?(-open)?|fabricmanager(-[0-9]+)?)$/'
-}
-
-function suspend_fabric() {
-    local state answer
-    state="$(
-        /usr/bin/systemctl show --property=UnitFileState --value -- nvidia-fabricmanager.service
-    )"
-    if /usr/bin/systemctl is-active --quiet -- nvidia-fabricmanager.service; then
-        if [[ -z "${YES}" ]]; then
-            if ! read -r -p "Stop Fabric Manager for the driver update? [y/N] " answer; then
-                abort "Installation cancelled."
-            fi
-            if [[ "${answer,,}" != "y" && "${answer,,}" != "yes" ]]; then
-                abort "Installation cancelled."
-            fi
-        fi
-        FABRIC_BEFORE="$(fabric_signature)"
-        FABRIC_RESTORE="true"
-    elif [[ -z "${state}" ]]; then
-        return 0 # a fresh node has no Fabric Manager service to suspend
-    fi
-    # Keep package scripts and the driver installer's exit trap from starting an old daemon.
-    if [[ "${state}" != masked* ]]; then
-        FABRIC_TEMP_MASK="true"
-        exec_cmd "/usr/bin/systemctl mask --runtime -- nvidia-fabricmanager.service"
-    fi
-    if [[ -n "${FABRIC_RESTORE}" ]]; then
-        exec_cmd "/usr/bin/systemctl stop -- nvidia-fabricmanager.service"
+        exec_cmd "/bin/systemctl stop -- ${units[*]@Q}"
     fi
 }
 
@@ -767,13 +833,14 @@ function toolkit_indexes() {
         "Origin: https://nvidia.github.io/libnvidia-container/stable"
 }
 
-function container_toolkit_state() {
+function package_state() {
     local status=0
     # shellcheck disable=SC2016 # `dpkg-query` expands its own package fields.
-    /usr/bin/dpkg-query -W -f='${db:Status-Status}\n' nvidia-container-toolkit 2>/dev/null || status="$?"
+    /usr/bin/dpkg-query -W -f='${db:Status-Status}\n' -- "$1" 2>/dev/null || status="$?"
     if [[ "${status}" -eq 1 ]]; then
         echo not-installed
-    else
+    elif [[ "${status}" -ne 0 ]]; then
+        echo "Could not query \`$1\` with \`dpkg-query\` (exit ${status}). Check \`dpkg --audit\`." >&2
         return "${status}"
     fi
 }
@@ -829,12 +896,58 @@ function docker_runtime_registered() {
         ' >/dev/null
 }
 
-function signal_docker_reload() {
-    exec_cmd "/usr/bin/systemctl kill --kill-who=main --signal=HUP -- docker.service"
+function start_docker_units() {
+    if [[ "$#" -eq 0 ]]; then return; fi
+    # A socket-only host needs the daemon unmasked, but must not start it.
+    if [[ " $* " == *" docker.socket "* && -z "${DOCKER_WAS_ACTIVE["docker.service"]:-}" ]]; then
+        # shellcheck disable=SC2310 # Propagate the unmask failure before starting any units.
+        unmask_service docker.service "${DOCKER_FILE_STATE["docker.service"]}" || return "$?"
+    fi
+    exec_cmd "/bin/systemctl start -- ${*@Q}"
+}
+
+# shellcheck disable=SC2310 # Return failures to cleanup so other units can still be restored.
+function restore_docker_unit() {
+    local unit="$1" result
+    if start_docker_units "${unit}"; then return; fi
+
+    # A rollback can exhaust systemd's start limit. Retry only that failure, once.
+    result="$(/bin/systemctl show --property=Result --value -- "${unit}")" || return 1
+    [[ "${result}" == start-limit-hit ]] || return 1
+    exec_cmd "/bin/systemctl reset-failed -- ${unit@Q}" || return 1
+    exec_cmd "/bin/systemctl start -- ${unit@Q}"
+}
+
+# The exit trap handles startup failures and signals alike, before deleting the backup.
+function restore_docker_config() {
+    local config="$1"
+    # A failed publish leaves our temporary file separate from the administrator's file.
+    if [[ -e "${DOCKER_TEMP}" && ! "${DOCKER_TEMP}" -ef "${config}" ]]; then
+        return 0
+    fi
+    if ! /usr/bin/cmp -s -- "${STAGE}/daemon.json" "${config}"; then
+        echo "Docker configuration changed during setup. Check \`${config}\` before retrying." >&2
+        return 1
+    fi
+    # shellcheck disable=SC2310 # Each restore command propagates failure to the exit trap.
+    if [[ -f "${STAGE}/daemon.original" ]]; then
+        local directory="${config%/*}"
+        DOCKER_TEMP="$(exec_cmd "/bin/mktemp -- ${directory@Q}/.daemon.json.XXXXXXXX")" || return 1
+        exec_cmd "/bin/cp --preserve=all -- ${STAGE@Q}/daemon.original ${DOCKER_TEMP@Q}" || return 1
+        exec_cmd "/bin/mv -fT -- ${DOCKER_TEMP@Q} ${config@Q}" || return 1
+        DOCKER_TEMP=""
+    else
+        exec_cmd "/usr/bin/unlink -- ${config@Q}" || return 1
+    fi
+    echo "Restored the previous Docker configuration on disk." >&2
+    # Cleanup starts the original daemon with the restored configuration.
+    if [[ -n "${DOCKER_WAS_ACTIVE["docker.service"]:-}" ]]; then
+        exec_cmd "/bin/systemctl stop -- docker.service"
+    fi
 }
 
 function configure_docker() {
-    local config directory deadline changed="true" signaled=""
+    local config directory
     # Follow an administrator's symlink and replace the target atomically.
     config="$(/usr/bin/realpath -m -- "${DOCKER_CONFIG_FILE}")"
     directory="${config%/*}"
@@ -853,73 +966,30 @@ function configure_docker() {
         exec_cmd "/usr/bin/jq -Sc . ${STAGE@Q}/daemon.original >${STAGE@Q}/before.json"
         exec_cmd "/usr/bin/jq -Sc . ${STAGE@Q}/daemon.json >${STAGE@Q}/after.json"
         if /usr/bin/cmp -s -- "${STAGE}/before.json" "${STAGE}/after.json"; then
-            changed=""
+            return 0
         fi
     fi
-    if [[ -n "${changed}" ]]; then
-        DOCKER_TEMP="$(exec_cmd "/usr/bin/mktemp -- ${directory@Q}/.daemon.json.XXXXXXXX")"
-        if [[ -f "${STAGE}/daemon.original" ]]; then
-            exec_cmd "/bin/cp --preserve=all -- ${STAGE@Q}/daemon.original ${DOCKER_TEMP@Q}"
-        else
-            exec_cmd "/bin/chmod -- 0644 ${DOCKER_TEMP@Q}"
-        fi
-        exec_cmd "/bin/cat -- ${STAGE@Q}/daemon.json >${DOCKER_TEMP@Q}"
-        if [[ -f "${STAGE}/daemon.original" ]]; then
-            if ! /usr/bin/cmp -s -- "${STAGE}/daemon.original" "${config}"; then
-                abort "Docker configuration changed during setup. Review \`${config}\` before configuring the NVIDIA runtime."
-            fi
-            exec_cmd "/bin/mv -fT -- ${DOCKER_TEMP@Q} ${config@Q}"
-        else
-            # A hard link publishes the new file only if the path is still absent.
-            exec_cmd "/bin/ln -T -- ${DOCKER_TEMP@Q} ${config@Q}"
-            exec_cmd "/usr/bin/unlink -- ${DOCKER_TEMP@Q}"
-        fi
-        DOCKER_TEMP=""
+
+    DOCKER_TEMP="$(exec_cmd "/bin/mktemp -- ${directory@Q}/.daemon.json.XXXXXXXX")"
+    if [[ -f "${STAGE}/daemon.original" ]]; then
+        exec_cmd "/bin/cp --preserve=all -- ${STAGE@Q}/daemon.original ${DOCKER_TEMP@Q}"
+    else
+        exec_cmd "/bin/chmod -- 0644 ${DOCKER_TEMP@Q}"
     fi
-    if [[ -z "${DOCKER_WAS_ACTIVE["docker.service"]}" ]]; then
-        return 0
-    fi
-    # A previous edit may already be on disk while the running daemon still uses its old table.
-    # shellcheck disable=SC2310 # This pipeline's status reflects the local Docker runtime table.
-    if [[ -z "${changed}" ]] && docker_runtime_registered; then
-        return 0
-    fi
-    # SIGHUP reloads runtimes without stopping containers, even when the active unit is masked.
-    # shellcheck disable=SC2310 # Signal delivery and daemon acceptance are checked separately.
-    if signal_docker_reload; then
-        signaled="true"
-        deadline="$((SECONDS + 10))"
-        while true; do
-            # shellcheck disable=SC2310 # Docker applies SIGHUP asynchronously.
-            if docker_runtime_registered; then
-                return 0
-            fi
-            if ((SECONDS >= deadline)); then
-                break
-            fi
-            /bin/sleep 1
-        done
-    fi
-    if [[ -n "${changed}" ]]; then
-        if ! /usr/bin/cmp -s -- "${STAGE}/daemon.json" "${config}"; then
-            abort "Docker reload failed and \`${config}\` changed during verification. Check the current configuration."
+    exec_cmd "/bin/cat -- ${STAGE@Q}/daemon.json >${DOCKER_TEMP@Q}"
+    # Arm rollback before publication so a signal cannot skip it.
+    DOCKER_ROLLBACK="${config}"
+    if [[ -f "${STAGE}/daemon.original" ]]; then
+        if ! /usr/bin/cmp -s -- "${STAGE}/daemon.original" "${config}"; then
+            abort "Docker configuration changed during setup. Review \`${config}\` before configuring the NVIDIA runtime."
         fi
-        if [[ -f "${STAGE}/daemon.original" ]]; then
-            DOCKER_TEMP="$(exec_cmd "/usr/bin/mktemp -- ${directory@Q}/.daemon.json.XXXXXXXX")"
-            exec_cmd "/bin/cp --preserve=all -- ${STAGE@Q}/daemon.original ${DOCKER_TEMP@Q}"
-            exec_cmd "/bin/mv -fT -- ${DOCKER_TEMP@Q} ${config@Q}"
-            DOCKER_TEMP=""
-        else
-            exec_cmd "/usr/bin/unlink -- ${config@Q}"
-        fi
-        echo "Restored the previous Docker configuration on disk." >&2
-        # Docker may have applied the change even if its API was unavailable during verification.
-        # shellcheck disable=SC2310 # Report a rollback signal failure explicitly.
-        if [[ -n "${signaled}" ]] && ! signal_docker_reload; then
-            abort "Docker could not reload the restored configuration. Check \`journalctl -u docker.service\`."
-        fi
+        exec_cmd "/bin/mv -fT -- ${DOCKER_TEMP@Q} ${config@Q}"
+    else
+        # A hard link publishes the new file only if the path is still absent.
+        exec_cmd "/bin/ln -T -- ${DOCKER_TEMP@Q} ${config@Q}"
+        exec_cmd "/usr/bin/unlink -- ${DOCKER_TEMP@Q}"
     fi
-    abort "Docker did not confirm the NVIDIA runtime. Check \`journalctl -u docker.service\`."
+    DOCKER_TEMP=""
 }
 
 function prepare_driver_ppa() {
@@ -950,150 +1020,127 @@ function main() {
     if [[ -n "${WSL_DISTRO_NAME:-}" ]] || /bin/grep -qi microsoft /proc/sys/kernel/osrelease; then
         abort "Install the GPU driver on the Windows host for WSL."
     fi
-    if ! /usr/bin/systemctl show --property=Version --value &>/dev/null; then
+    if ! /bin/systemctl show --property=Version --value &>/dev/null; then
         abort "Cannot reach systemd. Run this installer on the Ubuntu GPU host with systemd running as PID 1."
     fi
     if [[ ! -t 0 && -z "${YES}" ]]; then
         abort "Use \`--yes\` for unattended installation, or run from a terminal."
     fi
 
-    local unit driver branch loaded use_fabric_manager=""
+    local unit activity installed driver branch loaded
     for unit in "${DOCKER_UNITS[@]}"; do
-        DOCKER_FILE_STATE["${unit}"]="$(
-            /usr/bin/systemctl show --property=UnitFileState --value -- "${unit}"
-        )"
-        DOCKER_WAS_ACTIVE["${unit}"]=""
-        if /usr/bin/systemctl is-active --quiet -- "${unit}"; then
+        DOCKER_FILE_STATE["${unit}"]="$(unit_file_state "${unit}")"
+        activity="$(unit_activity "${unit}")"
+        if [[ "${activity}" == active ]]; then
             DOCKER_WAS_ACTIVE["${unit}"]="true"
         fi
     done
-    STAGE="$(exec_cmd "/usr/bin/mktemp -d -- /tmp/setup-nvidia-toolkits.XXXXXXXX")"
+    STAGE="$(exec_cmd "/bin/mktemp -d -- /tmp/setup-nvidia-toolkits.XXXXXXXX")"
     trap cleanup EXIT
     trap "exit 129" HUP
     trap "exit 130" INT
     trap "exit 143" TERM
     local -x DEBIAN_FRONTEND="noninteractive" LC_ALL="C"
+    # Even installing prerequisites can configure an unpacked driver or runtime.
+    installed="$(installed_driver)"
+    read -r INSTALLED_PACKAGE INSTALLED_DRIVER <<<"${installed}"
+    if [[ -z "${INSTALLED_DRIVER}" ]]; then UPGRADE=""; fi
     exec_cmd "/usr/bin/apt-get update"
     exec_cmd "/usr/bin/apt-get install --yes --no-install-recommends \
         ca-certificates curl git gnupg jq kmod lsof mawk procps sudo uidmap"
-    INSTALLED_DRIVER="$(installed_driver)"
-    if [[ -n "${UPGRADE}" && -z "${SELECTOR}" && -n "${INSTALLED_DRIVER}" ]]; then
+
+    local -a options=()
+    if [[ -n "${UPGRADE}" && -z "${SELECTOR}" ]]; then
         SELECTOR="package"
-        PACKAGE="${INSTALLED_DRIVER}"
-    fi
-    exec_cmd "/usr/bin/git clone --depth=1 -- https://github.com/XuehaiPan/nvitop.git \
-        ${STAGE@Q}/nvitop"
-    if [[ -z "${SELECTOR}" && -z "${YES}" ]]; then
-        prompt_choice SELECTOR "Driver selection" lts lts production package
+        PACKAGE="$(upgrade_package)"
+        options=(--upgrade-only)
+        if [[ -n "${FAMILY}" ]]; then options+=(--server); fi
+        if [[ -n "${FLAVOR}" ]]; then options+=("--${FLAVOR}"); fi
+    elif [[ -z "${SELECTOR}" && -z "${YES}" ]]; then
+        SELECTOR="$(prompt_choice "Driver selection" lts lts production package)"
     fi
     SELECTOR="${SELECTOR:-lts}"
-
-    # shellcheck disable=SC2310 # The hardware probe returns success only when it finds a switch.
-    if has_nvswitch; then
-        use_fabric_manager="true"
-    fi
-
     prepare_driver_ppa
     load_candidates
-    choose_driver
-    if [[ -n "${INSTALLED_FAMILY}" || -d "/sys/module/nvidia" ]]; then
-        echo "Warning: this host already has an NVIDIA driver. Changing it can stop GPU services and terminate GPU jobs." >&2
-    fi
-    branch="${PACKAGE#nvidia-driver-}"
-    branch="${branch%%-*}"
-    local installed_branch="${INSTALLED_DRIVER#nvidia-driver-}"
-    local -a options=("--package=${PACKAGE}")
-    if [[ "${INSTALLED_DRIVER}" != "${PACKAGE}" ]]; then
-        if [[ -n "${UPGRADE}" && "${installed_branch%%-*}" == "${branch}" ]]; then
-            abort "Omit \`--upgrade\` to switch from \`${INSTALLED_DRIVER}\` to \`${PACKAGE}\` within R${branch}."
+    local selection
+    selection="$(choose_driver)"
+    read -r PACKAGE driver <<<"${selection}"
+    if [[ "${driver}" != "${INSTALLED_DRIVER}" ]]; then
+        if [[ -n "${UPGRADE}" ]]; then
+            abort "To switch from \`${INSTALLED_DRIVER}\` to \`${driver}\`," \
+                "use \`--package=${PACKAGE}\` without \`--upgrade\`."
         fi
-        options+=(--latest)
-    elif [[ -n "${UPGRADE}" ]]; then
-        options+=(--upgrade-only)
+        options=("--package=${PACKAGE}")
+    elif [[ -n "${UPGRADE}" && "${#options[@]}" -eq 0 ]]; then
+        options=("--package=${PACKAGE}" --upgrade-only)
     fi
-    if [[ -n "${YES}" ]]; then
-        options+=(--yes)
-    fi
-    printf "Selected R%s (%s).\n" "${branch}" "${PACKAGE}"
-    select_fabric_stack "${use_fabric_manager}"
-    if [[ -n "${SUSPEND_FABRIC}" ]]; then
-        suspend_fabric
-    fi
-    # The wrapper has already shown the selection. Preserve nvitop's installation prompts.
-    exec_cmd "/bin/bash ${STAGE@Q}/nvitop/install-nvidia-driver.sh ${options[*]@Q}" |
-        /bin/sed -u '/^==> Available NVIDIA drivers (/,/^$/d'
-    driver="$(installed_driver)"
-    if [[ -z "${driver}" ]]; then
-        abort "The installer finished without an installed NVIDIA driver metapackage."
-    fi
-    branch="${driver#nvidia-driver-}"
-    branch="${branch%%-*}"
-    # A fresh driver's PCI probe can reveal a previously unbound switch.
-    # shellcheck disable=SC2310 # A negative probe is normal on a PCIe-only node.
-    if [[ -z "${use_fabric_manager}" ]] && has_nvswitch; then
-        use_fabric_manager="true"
-        # shellcheck disable=SC2310 # Report the resolver diagnostic before changing the fabric.
-        if ! resolve_fabric "${use_fabric_manager}" "${driver}"; then
-            abort "${FABRIC_ERROR}"
-        fi
-        if [[ -n "${SUSPEND_FABRIC}" ]]; then
-            suspend_fabric
+    branch="$(driver_major "${driver}")"
+    local label nvswitch=""
+    label="$(driver_label "${PACKAGE}" "${driver}")"
+    printf "Selected R%s (%s).\n" "${branch}" "${label}"
+    # shellcheck disable=SC2310 # A negative hardware probe is normal on PCIe-only hosts.
+    if has_nvswitch; then
+        nvswitch=true
+        if [[ "${#options[@]}" -gt 0 ]]; then
+            check_fabric_plan "${PACKAGE}" "nvidia-fabricmanager-${branch}"
+        else
+            check_missing_fabric_manager "nvidia-fabricmanager-${branch}"
         fi
     fi
-    install_fabric_packages "${use_fabric_manager}" "${driver}"
-    set_fabric_packages "${use_fabric_manager}" "${driver}"
-    if [[ "${#OBSOLETE_FABRIC_PACKAGES[@]}" -gt 0 ]]; then
-        abort "Fabric Manager packages from other branches still need purging: ${OBSOLETE_FABRIC_PACKAGES[*]}."
-    fi
-    if [[ -n "${FABRIC_PACKAGE}" ]]; then
-        if [[ -z "${FABRIC_RUNTIME_INSTALLED}" ]]; then
-            abort "Expected ${FABRIC_PACKAGE} for R${branch} after installation."
+    if [[ "${#options[@]}" -gt 0 ]]; then
+        if [[ -n "${INSTALLED_DRIVER}" || -d "/sys/module/nvidia" ]]; then
+            echo "Warning: driver changes can stop GPU services and terminate GPU jobs." >&2
         fi
-        exec_cmd "/usr/bin/apt-mark hold -- ${FABRIC_PACKAGE@Q}"
+        if [[ -n "${YES}" ]]; then options+=(--yes); fi
+        exec_cmd "/usr/bin/git clone --depth=1 -- https://github.com/XuehaiPan/nvitop.git \
+            ${STAGE@Q}/nvitop"
     fi
-    UNHELD_FABRIC_PACKAGES=()
 
+    stop_docker
+    if [[ "${#options[@]}" -gt 0 ]]; then
+        exec_cmd "/bin/bash ${STAGE@Q}/nvitop/install-nvidia-driver.sh ${options[*]@Q}"
+        # `nvitop` refreshes APT, which can change the target of a transitional package.
+        local actual
+        installed="$(installed_driver)"
+        read -r _ actual <<<"${installed}"
+        if [[ -z "${actual}" ]]; then
+            abort "No installed NVIDIA driver found after setup. Check \`dpkg --audit\`."
+        fi
+        if [[ "${actual}" != "${driver}" ]]; then
+            echo "APT refreshed the target of \`${PACKAGE}\` from \`${driver}\` to \`${actual}\`." >&2
+            branch="$(driver_major "${actual}")"
+        fi
+    fi
     if ! loaded="$(
         /usr/bin/nvidia-smi --query-gpu=driver_version --format=csv,noheader | /usr/bin/sort -u
-    )"; then
-        loaded=""
-    fi
-    if [[ "${loaded}" != "${branch}."* || "${loaded}" == *$'\n'* ]]; then
+    )" || [[ "${loaded}" != "${branch}."* || "${loaded}" == *$'\n'* ]]; then
         abort "Expected a loaded R${branch} driver. Check \`nvidia-smi\`, DKMS, and whether the node needs a reboot."
     fi
-    if [[ -n "${FABRIC_PACKAGE}" ]]; then
-        case "$(
-            /usr/bin/systemctl show --property=UnitFileState --value -- nvidia-fabricmanager.service
-        )" in
-            masked) exec_cmd "/usr/bin/systemctl unmask -- nvidia-fabricmanager.service" ;;
-            masked-runtime)
-                exec_cmd "/usr/bin/systemctl unmask --runtime -- nvidia-fabricmanager.service"
-                ;;
-            *) ;;
-        esac
-        FABRIC_TEMP_MASK=""
-        # shellcheck disable=SC2310 # Report the service's diagnostic log if startup fails.
-        if ! exec_cmd "/usr/bin/systemctl enable --now nvidia-fabricmanager.service"; then
-            abort "Fabric Manager failed to start. Check \`journalctl -u nvidia-fabricmanager.service\` on this host."
-        fi
-        exec_cmd "/usr/bin/systemctl is-active --quiet -- nvidia-fabricmanager.service"
-        FABRIC_RESTORE=""
+    # A fresh driver's PCI probe can reveal a previously unbound switch.
+    # shellcheck disable=SC2310 # A negative hardware probe is normal on PCIe-only hosts.
+    if [[ -n "${nvswitch}" ]] || has_nvswitch; then
+        setup_fabric_manager "nvidia-fabricmanager-${branch}"
     fi
 
     if [[ ! -x "/usr/bin/docker" || (! -x "/usr/bin/dockerd" && ! -x "/usr/sbin/dockerd") ]]; then
         exec_cmd "/usr/bin/curl -fsSL -- https://get.docker.com | /bin/sh -s -- --no-autostart"
     fi
-    local toolkit_state
-    toolkit_state="$(container_toolkit_state)"
+    local toolkit_state runtime_configured=""
+    toolkit_state="$(package_state nvidia-container-toolkit)"
     if [[ "${toolkit_state}" != "installed" ]]; then
         install_container_toolkit
     fi
     if [[ -f "${DOCKER_RUNTIME_PENDING}" ]]; then
         configure_docker
-        if [[ -n "${DOCKER_WAS_ACTIVE["docker.service"]}" ]]; then
-            echo "Restart Docker with \`sudo systemctl restart docker\` when workloads allow."
-            echo "The running daemon may need a restart to recognize \`--gpus all\`."
+        runtime_configured=true
+    fi
+    start_docker_units "${!DOCKER_WAS_ACTIVE[@]}"
+    if [[ -n "${runtime_configured}" ]]; then
+        # shellcheck disable=SC2310 # The pipeline checks the local Docker runtime table.
+        if [[ -n "${DOCKER_WAS_ACTIVE["docker.service"]:-}" ]] && ! docker_runtime_registered; then
+            abort "NVIDIA runtime verification failed. Check \`journalctl -u docker.service\`."
         fi
+        DOCKER_ROLLBACK=""
         exec_cmd "/usr/bin/unlink -- ${DOCKER_RUNTIME_PENDING@Q}"
     fi
     echo "NVIDIA driver ${loaded} is loaded. Run \`nvidia-smi -L\` to list the host GPUs."

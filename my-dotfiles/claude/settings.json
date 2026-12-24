@@ -386,7 +386,7 @@
           },
           {
             "type": "command",
-            "command": "bash -c 'cd \"${CLAUDE_PROJECT_DIR}\" && git config alias.save \"! cd -- \\\"\\$(git rev-parse --show-toplevel)\\\"; message=\\\"\\$*\\\"; message=\\\"\\${message#\\\"\\${message%%[![:space:]]*}\\\"}\\\"; case \\\"\\${message}\\\" in \\\"\\\") message=\\\"wip\\\" ;; wip:*|WIP:*|\\\\[wip\\\\]*|\\\\[WIP\\\\]*) ;; *) message=\\\"wip: \\${message}\\\" ;; esac; git add --all && git diff --cached --quiet || git commit -m \\\"\\${message}\\\"; :\" || true'"
+            "command": "bash -c 'cd \"${CLAUDE_PROJECT_DIR}\" && git config alias.save \"!f() { message=\\\"\\$*\\\"; message=\\\"\\${message#\\\"\\${message%%[![:space:]]*}\\\"}\\\"; case \\\"\\${message}\\\" in \\\"\\\") message=\\\"wip\\\" ;; wip:*|WIP:*|\\\\[wip\\\\]*|\\\\[WIP\\\\]*) ;; *) message=\\\"wip: \\${message}\\\" ;; esac; git add --all || return; git diff --cached --quiet; result=\\\"\\$?\\\"; [ \\\"\\${result}\\\" -eq 1 ] || return \\\"\\${result}\\\"; git commit -m \\\"\\${message}\\\"; }; f\" || true'"
           },
           {
             "type": "command",
